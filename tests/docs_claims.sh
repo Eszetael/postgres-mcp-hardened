@@ -231,7 +231,7 @@ fi
 #
 # Tolerance is 8%. npm download counts move a few percent week to week on their own, and a check
 # that fires on ordinary noise gets muted, which costs more than it saves.
-grep -oE '[0-9]+k downloads a month' README.md | head -1 > "$tmpdir/claimed" || true
+grep -oE '[0-9,]+ downloads in the 30 days to [0-9]+ [A-Za-z]+ [0-9]{4}' README.md | head -1 > "$tmpdir/claimed" || true
 if ! curl -sf -m 15 -o "$tmpdir/npm.json" \
         "https://api.npmjs.org/downloads/point/last-month/@modelcontextprotocol/server-postgres"; then
     echo "WARN Control G: npm unreachable — the download figure went unchecked this run"
@@ -243,7 +243,7 @@ claimed_raw = io.open(os.path.join(d, "claimed"), encoding="utf-8").read().strip
 if not claimed_raw:
     print("FAIL Control G: README no longer states a download figure in the expected form")
     sys.exit(1)
-claimed = int(re.match(r"(\d+)k", claimed_raw).group(1)) * 1000
+claimed = int(re.match(r"([\d,]+) downloads", claimed_raw).group(1).replace(",", ""))
 actual = json.load(io.open(os.path.join(d, "npm.json"), encoding="utf-8"))["downloads"]
 drift = abs(claimed - actual) / actual
 if drift > 0.08:
