@@ -43,6 +43,11 @@ Every behavioural claim in `README.md`, `SECURITY.md` and `COMPLIANCE_OWASP_MCP_
 reproducible with a command. If you change behaviour, change the sentence describing it in the same
 commit. Documentation that overstates what the code does is treated as a defect, not a rough edge.
 
+## Language
+
+Everything in this repository is in English: commit messages, pull request titles and descriptions,
+issues, and every file (code comments, documentation, test names).
+
 ## Reporting a vulnerability
 
 Please do not open a public issue — see [SECURITY.md](SECURITY.md).
