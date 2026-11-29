@@ -1,45 +1,39 @@
 # postgres-mcp-hardened
 
-> ### 🚧 Version 0.1.12: our own audit of the published 0.1.11
->
-> Published the same way as before: binaries for five platforms with checksums, Sigstore signatures
-> and build provenance; `.mcpb` bundles; an image on `ghcr.io`; a package on npm from GitHub Actions
-> through trusted publishing; and an entry in the official MCP registry.
->
-> **0.1.12 closes bypasses of the schema allowlist and of the audit log's own protection, found by us
-> in the released 0.1.11** ([GHSA-cxv3-jw58-9gr9](https://github.com/Eszetael/postgres-mcp-hardened/security/advisories/GHSA-cxv3-jw58-9gr9)).
-> With `MCP_ALLOW_SCHEMAS` set, a function outside the allowlist still ran when the query never named
-> it: through an operator (`SELECT 1 ### 1`), a domain's `CHECK`, a cast `WITH FUNCTION`, a default
-> operator class or a view. Over a `SECURITY DEFINER` function, `SELECT 50::d` returned a row and
-> `SELECT 150::d` an error: an oracle on data outside the allowlist. Casts to `regclass` told whether a
-> hidden table exists. `--verify-audit` with a key accepted entries written without it. For six
-> spellings of `DATABASE_URL` the password was written to the audit log: **if you shipped audit logs
-> from 0.1.11 or older to a log collector, rotate the database password.** If you run 0.1.11 or older,
-> upgrade.
->
-> **The lesson of this release: PostgreSQL runs code the query does not name.** A check over the
-> words of a statement cannot see a domain constraint or a cast, so with an allowlist active, types
-> and views that carry user code are now refused before planning, and the message names the type and
-> the function. Extensions in `MCP_TRUSTED_EXTENSIONS` count as built-in.
->
-> Also fixed: two `X-Forwarded-For` lines gave a client its own rate-limit bucket; filling the session
-> table logged every client out; another token could end a session it did not open; an idle client
-> could hold HTTP connections without limit; `MCP_REDACT_REQUIRE_REVOKE=1` reported success when its
-> check failed. An independent review before the tag found 17 faults in the first round of these
-> fixes; each is in [`CHANGELOG.md`](CHANGELOG.md) with its query.
->
-> The advisory for 0.1.10, [GHSA-xjfm-h4wm-qmp6](https://github.com/Eszetael/postgres-mcp-hardened/security/advisories/GHSA-xjfm-h4wm-qmp6),
-> stayed a draft after 0.1.11 shipped. It is published now.
->
-> Still documented and **not** solved, in [`THREAT_MODEL.md`](THREAT_MODEL.md): 49 bytes of SQL make
-> PostgreSQL fold a constant into 5.9 GB of backend memory during planning, and enough client addresses
-> can fill the connection table; put a reverse proxy with its own limits in front of a public listener.
->
-> Everything here is 0.1.x because nobody outside this project has run it against their own data.
+[![CI](https://github.com/Eszetael/postgres-mcp-hardened/actions/workflows/ci.yml/badge.svg)](https://github.com/Eszetael/postgres-mcp-hardened/actions/workflows/ci.yml)
+[![npm](https://img.shields.io/npm/v/postgres-mcp-hardened)](https://www.npmjs.com/package/postgres-mcp-hardened)
 
-**The official Postgres MCP server was deprecated in 2024 and still gets 650k downloads a month. Its entire defence is one database-level read-only transaction — and that alone does not stop every write. This is a maintained Rust replacement with defence in depth.**
+**A hardened, read-only Rust replacement for the deprecated `@modelcontextprotocol/server-postgres`: an MCP server that lets an AI agent query PostgreSQL with defence in depth.**
+
+![Terminal: postgres-mcp-hardened --validate refuses pg_read_file and allows a plain SELECT](docs/demo.svg)
 
 A drop-in [Model Context Protocol](https://modelcontextprotocol.io) server that lets an AI agent query PostgreSQL — **read-only, enforced at the database level**, with real SQL validation, timeouts, cost limits, OAuth 2.1, and an audit trail. Speaks **Streamable HTTP** and stdio, and negotiates the MCP revision: `2026-07-28` (current, and the default since upstream released it on 2026-08-03), `2025-11-25`, and `2025-06-18` — what most shipping clients still speak today. A client asks for what it knows; it is not negotiated down.
+
+## Quickstart (60 seconds)
+
+Add it to your MCP client (Claude Desktop, Cursor, Claude Code) — there is no Node runtime at run time,
+the npm package is a launcher that fetches the native binary for your platform and verifies its
+checksum before running it:
+
+```jsonc
+{
+  "mcpServers": {
+    "postgres": {
+      "command": "npx",
+      "args": ["-y", "postgres-mcp-hardened", "--stdio"],
+      "env": { "DATABASE_URL": "postgres://readonly_user:PASSWORD@localhost:5432/mydb" }
+    }
+  }
+}
+```
+
+The connection string goes in `env`, not in `args`, on purpose: arguments show up in `ps` output and
+in shell history on a shared machine, and a database password does not belong there. Use a
+least-privilege read-only role (`--print-setup-sql` writes the statements). Other ways in: [Install](#install).
+
+To try the whole thing against a real database first, `docker compose -f examples/docker-compose.yml up -d`
+brings up PostgreSQL with sample data and the server in front of it, connecting as a role that holds
+`SELECT` and nothing else.
 
 ## Try to break it — one command, no database
 
@@ -75,19 +69,28 @@ npx postgres-mcp-hardened --fuzz 1000000
 # RESULT: 0 invariant violations
 ```
 
-For the whole thing against a real database, `docker compose -f examples/docker-compose.yml up -d`
-brings up PostgreSQL with sample data and the server in front of it, connecting as a role that holds
-`SELECT` and nothing else.
-
 Every bypass found so far lives in the `MUST_REJECT` corpus in `src/validate.rs` and runs on every
 commit, recorded with what it cost rather than tidied away. Yours would join them.
 
-## Why
-
 `@modelcontextprotocol/server-postgres` is **deprecated on npm** (last publish December 2024) and
-still sees **475,790 downloads in the 30 days to 9 August 2026**. Credit where it is due: its approach is not naive — it
+still sees hundreds of thousands of monthly downloads:
+**581,980 downloads in the 30 days to 28 November 2026** ([npm](https://api.npmjs.org/downloads/point/last-month/@modelcontextprotocol/server-postgres)).
+Credit where it is due: its approach is not naive — it
 wraps each query in `BEGIN TRANSACTION READ ONLY` and always `ROLLBACK`s, which is a real defence
-and one this server now adopts as well.
+and one this server now adopts as well. Its entire defence is that one database-level read-only
+transaction, and that alone does not stop every write.
+
+This server stacks the layers instead:
+
+- **AST validation** (sqlparser) in front of the database: multi-statement input, `DROP`, writing CTEs
+  and `SELECT ... INTO` are rejected before they are sent.
+- **The read-only transaction and the rollback**, as in the original, plus a denylist for the
+  functions that write despite them.
+- **Timeouts and cost limits:** `statement_timeout`, `idle_in_transaction_session_timeout` and an
+  `EXPLAIN` cost guard.
+- **A start-up gate:** no network listener when the role it was given can write.
+- **Authentication and audit:** OAuth 2.1, and a tamper-evident hash-chained audit log.
+- **Prompt-injection handling:** row data is wrapped `trusted="false"` with delimiter escaping.
 
 The problem is that it is the *only* defence, and it is not complete:
 
@@ -134,6 +137,38 @@ The problem is that it is the *only* defence, and it is not complete:
 This server keeps the rollback, adds AST validation in front of it, and adds the operational layers
 the original never had.
 
+## Status: pre-1.0
+
+This is 0.1.x, and it is meant to be read that way. The first release was 0.1.0 on 9 August 2026.
+What it has been through, all of it recorded in [`CHANGELOG.md`](CHANGELOG.md):
+
+- **Six rounds of audit or outside review**, each with its findings and the query that reproduced
+  them: an external review of the tool surface and an independent reviewer (0.1.7); an outside review
+  of a draft article, four reviewers, six bypasses (0.1.8, finished in 0.1.10); the maintainers' own
+  audit of the released 0.1.10 (0.1.11); the maintainers' second audit of the released 0.1.11, with
+  618 live probes over PostgreSQL 13 to 18, and an independent review before the tag (0.1.12). An
+  earlier independent review is written up in [`docs/AUDIT_2026-07-26.md`](docs/AUDIT_2026-07-26.md).
+- **A deterministic fuzzer** that prints its seed (`--fuzz`, above), and a corpus of bypasses
+  (`MUST_REJECT`) that runs on every commit.
+- **Two published security advisories:**
+  [GHSA-xjfm-h4wm-qmp6](https://github.com/Eszetael/postgres-mcp-hardened/security/advisories/GHSA-xjfm-h4wm-qmp6)
+  (0.1.10) and
+  [GHSA-cxv3-jw58-9gr9](https://github.com/Eszetael/postgres-mcp-hardened/security/advisories/GHSA-cxv3-jw58-9gr9)
+  (0.1.11, fixed in 0.1.12). Both were found by us, in our own releases.
+
+What it has not been through: nobody outside this project has run it against their own data.
+**Wanted: deployments on real, read-only databases**, and reports of whatever looks wrong — a
+bypass through [`SECURITY.md`](SECURITY.md), anything else as an
+[issue](https://github.com/Eszetael/postgres-mcp-hardened/issues). Known limits are documented, not
+hidden, in [`THREAT_MODEL.md`](THREAT_MODEL.md).
+
+## Latest release
+
+Version 0.1.12 is our own second audit of the published 0.1.11: it closes bypasses of the schema
+allowlist and of the audit log's own protection ([GHSA-cxv3-jw58-9gr9](https://github.com/Eszetael/postgres-mcp-hardened/security/advisories/GHSA-cxv3-jw58-9gr9)),
+and if you shipped audit logs from 0.1.11 or older to a log collector, rotate the database password.
+Details, with every query, in [`CHANGELOG.md`](CHANGELOG.md#0112--2026-11-23--a-second-audit-of-the-published-0111); if you run 0.1.11 or older, upgrade.
+
 ## `postgres-mcp-hardened` vs the archived original
 
 | | archived `server-postgres` | **postgres-mcp-hardened** |
@@ -161,24 +196,10 @@ Five ways in, in the order most people want them.
 bundle asks for the connection string and stores it in the OS keychain rather than in a plain-text
 config file. Nothing to install, nothing to edit.
 
-**Through npm** — shortest, and the one your MCP client config can point at directly. There is no
-Node runtime involved at run time: the package is a launcher that fetches the native binary for your
-platform and verifies its checksum before running it.
-
-```jsonc
-{
-  "mcpServers": {
-    "postgres": {
-      "command": "npx",
-      "args": ["-y", "postgres-mcp-hardened", "--stdio"],
-      "env": { "DATABASE_URL": "postgres://readonly_user:PASSWORD@localhost:5432/mydb" }
-    }
-  }
-}
-```
-
-The connection string goes in `env`, not in `args`, on purpose: arguments show up in `ps` output and
-in shell history on a shared machine, and a database password does not belong there.
+**Through npm** — shortest, and the one your MCP client config can point at directly: see the
+[Quickstart](#quickstart-60-seconds) for the config. There is no Node runtime involved at run time;
+the package is a launcher that fetches the native binary for your platform and verifies its checksum
+before running it.
 
 **A binary from the releases page** — one file, nothing to keep up to date, and the option to take if
 your machine has no Node at all. (Not a *static* binary, as this page claimed until 0.1.7: the

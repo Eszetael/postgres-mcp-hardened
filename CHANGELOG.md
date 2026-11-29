@@ -204,6 +204,30 @@ test and a case in `tests/acceptance.sh`:
   and 0.62 did not, was accepted; the `pg_config` and `pg_stat_statements` entries were prefixes and
   refused a user's `public.pg_configs` as a "side-effect function". All fixed.
 
+### Advisories, upgrade advice and what was published
+
+- The advisory for this release is
+  [GHSA-cxv3-jw58-9gr9](https://github.com/Eszetael/postgres-mcp-hardened/security/advisories/GHSA-cxv3-jw58-9gr9).
+  If you run 0.1.11 or older, upgrade. Older audit logs carry the database password in six spellings
+  of `DATABASE_URL` (see above): **if you shipped audit logs from 0.1.11 or older to a log collector,
+  rotate the database password.**
+- The advisory for 0.1.10,
+  [GHSA-xjfm-h4wm-qmp6](https://github.com/Eszetael/postgres-mcp-hardened/security/advisories/GHSA-xjfm-h4wm-qmp6),
+  stayed a draft after 0.1.11 shipped; it is published now.
+- The lesson of this release: PostgreSQL runs code the query does not name. A check over the words of a
+  statement cannot see a domain constraint or a cast, so with an allowlist active, types and views
+  that carry user code are refused before planning, and the message names the type and the function.
+  Extensions in `MCP_TRUSTED_EXTENSIONS` count as built-in.
+- The independent review before the tag found 17 faults in the first round of these fixes; they are
+  listed in the previous section, each with its query.
+- Published as for earlier releases: binaries for five platforms with checksums, Sigstore signatures
+  and build provenance; `.mcpb` bundles; an image on `ghcr.io`; a package on npm from GitHub Actions
+  through trusted publishing; and an entry in the official MCP registry.
+- Still documented and not solved, in `THREAT_MODEL.md`: 49 bytes of SQL make PostgreSQL fold a
+  constant into 5.9 GB of backend memory during planning, and enough client addresses can fill the
+  connection table; put a reverse proxy with its own limits in front of a public listener.
+- Everything here is 0.1.x because nobody outside this project has run it against their own data.
+
 ### What this release does not claim
 
 `SELECT 1 x UNION ALL TABLE seq` is not a serialisation fault: PostgreSQL rejects it because a

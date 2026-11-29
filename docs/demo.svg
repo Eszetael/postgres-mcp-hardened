@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="190" viewBox="0 0 800 190" role="img" aria-label="Terminal: postgres-mcp-hardened --validate refuses pg_read_file and allows a plain SELECT">
+<style>text{font:14px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;white-space:pre}.p{fill:#e6edf3}.d{fill:#7d8590}.r{fill:#ff7b72;font-weight:bold}.a{fill:#3fb950;font-weight:bold}
+.s{opacity:0;animation:in .01s forwards}@keyframes in{to{opacity:1}}</style>
+<rect width="800" height="190" rx="8" fill="#0d1117"/>
+<rect width="800" height="30" rx="8" fill="#161b22"/><circle cx="18" cy="15" r="6" fill="#ff5f56"/><circle cx="38" cy="15" r="6" fill="#ffbd2e"/><circle cx="58" cy="15" r="6" fill="#27c93f"/>
+<text x="16" y="52" class="s" style="animation-delay:0.3s"><tspan class="d">$ </tspan><tspan class="p">npx postgres-mcp-hardened --validate "SELECT * FROM pg_read_file('/etc/passwd')"</tspan></text>
+<text x="16" y="78" class="s r" style="animation-delay:1.2s">REJECT: non-read-only statement: side-effect function: pg_read_file</text>
+<text x="16" y="130" class="s" style="animation-delay:2.6s"><tspan class="d">$ </tspan><tspan class="p">npx postgres-mcp-hardened --validate "SELECT id, name FROM customers WHERE id = 1"</tspan></text>
+<text x="16" y="156" class="s a" style="animation-delay:3.5s">ALLOW</text>
+</svg>
