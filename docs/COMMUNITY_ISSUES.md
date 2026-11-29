@@ -40,8 +40,8 @@ Their trackers describe what still goes wrong in this space. Each was checked ag
 
 | Reported | 👍 | Here |
 |---|---|---|
-| [crystaldba#98](https://github.com/crystaldba/postgres-mcp/issues/98) A new connection pool per client, never cleaned up | 9 | One pool per configured database, shared by every session: 20 client sessions used one connection. *verified* (acceptance: "20 client sessions share one pool") |
-| [crystaldba#141](https://github.com/crystaldba/postgres-mcp/issues/141) / [#162](https://github.com/crystaldba/postgres-mcp/issues/162) The published image lags the code | 15 | The container is built and pushed from the same tag that produces the binaries, amd64 and arm64. |
+| [crystaldba#98](https://github.com/crystaldba/postgres-mcp/issues/98) A new connection pool per client, never cleaned up | 10 | One pool per configured database, shared by every session: 20 client sessions used one connection. *verified* (acceptance: "20 client sessions share one pool") |
+| [crystaldba#141](https://github.com/crystaldba/postgres-mcp/issues/141) / [#162](https://github.com/crystaldba/postgres-mcp/issues/162) The published image lags the code | 16 | The container is built and pushed from the same tag that produces the binaries, amd64 and arm64. |
 | [crystaldba#99](https://github.com/crystaldba/postgres-mcp/issues/99) Hardcoded query timeout | 9 | `MCP_STATEMENT_TIMEOUT`, validated at startup. |
 | [crystaldba#71](https://github.com/crystaldba/postgres-mcp/issues/71) Table and column comments missing from metadata | 3 | `describe_table` and the resources return `COMMENT ON` text, primary keys and foreign keys. *verified* (acceptance: "column comments are exposed") |
 | [crystaldba#171](https://github.com/crystaldba/postgres-mcp/issues/171) / [dbhub#66](https://github.com/bytebase/dbhub/issues/66) Is there a bearer token for the server itself? | 1 | `MCP_BEARER_TOKEN`, compared in constant time, alongside or instead of OAuth 2.1. *verified* (acceptance: "request with the token is served") |
