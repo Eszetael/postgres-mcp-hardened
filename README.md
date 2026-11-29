@@ -1,47 +1,43 @@
 # postgres-mcp-hardened
 
-> ### 🚧 Version 0.1.10 — the rest of an outside review, and a fix that was too blunt
+> ### 🚧 Version 0.1.12: our own audit of the published 0.1.11
 >
-> Published: binaries for five platforms with checksums, Sigstore signatures and build provenance;
-> `.mcpb` bundles for one-click install; an image on `ghcr.io` for amd64 and arm64; a package on npm;
-> and an entry in the official MCP registry.
+> Published the same way as before: binaries for five platforms with checksums, Sigstore signatures
+> and build provenance; `.mcpb` bundles; an image on `ghcr.io`; a package on npm from GitHub Actions
+> through trusted publishing; and an entry in the official MCP registry.
 >
-> **0.1.8 and 0.1.9 closed six bypasses that four independent reviewers found in 0.1.7, none of them
-> found by us.** Two days of our own adversarial work had come back mostly clean the day before.
-> Passing the tests you thought to write is not the same as looking. The one that mattered most needs
-> no privileges at all: with a column redacted, a join on it through `USING` answered whether a given
-> value was present, which is a complete equality oracle against the least-privilege reader this
-> project tells you to configure.
+> **0.1.12 closes bypasses of the schema allowlist and of the audit log's own protection, found by us
+> in the released 0.1.11** ([GHSA-cxv3-jw58-9gr9](https://github.com/Eszetael/postgres-mcp-hardened/security/advisories/GHSA-cxv3-jw58-9gr9)).
+> With `MCP_ALLOW_SCHEMAS` set, a function outside the allowlist still ran when the query never named
+> it: through an operator (`SELECT 1 ### 1`), a domain's `CHECK`, a cast `WITH FUNCTION`, a default
+> operator class or a view. Over a `SECURITY DEFINER` function, `SELECT 50::d` returned a row and
+> `SELECT 150::d` an error: an oracle on data outside the allowlist. Casts to `regclass` told whether a
+> hidden table exists. `--verify-audit` with a key accepted entries written without it. For six
+> spellings of `DATABASE_URL` the password was written to the audit log: **if you shipped audit logs
+> from 0.1.11 or older to a log collector, rotate the database password.** If you run 0.1.11 or older,
+> upgrade.
 >
-> **0.1.10 closes the three findings that were left open.** With `MCP_ALLOW_SCHEMAS=public`,
-> `SELECT * FROM secret.salaries` was refused while `describe_table` handed over every column, type
-> and default of that same table. An ordinary connection string carrying no `sslmode` used the
-> driver's `prefer`, which sends everything in the clear whenever the server declines TLS, and anyone
-> on the wire can make it decline. And `MCP_SSLROOTCERT` added a private certificate authority to 242
-> public ones instead of replacing them, so an operator who believed they had pinned trust to their
-> own issuer had not.
+> **The lesson of this release: PostgreSQL runs code the query does not name.** A check over the
+> words of a statement cannot see a domain constraint or a cast, so with an allowlist active, types
+> and views that carry user code are now refused before planning, and the message names the type and
+> the function. Extensions in `MCP_TRUSTED_EXTENSIONS` count as built-in.
 >
-> **The first version of that TLS fix was wrong in a way worth reading about.** It asked "is this
-> loopback" and demanded TLS from everything else, which took down six PostgreSQL version jobs, the
-> conformance run, the container check and the adversarial corpus in a single push. All of them reach
-> the database the way ordinary deployments do: `postgres://user:pass@postgres:5432/db`, a service
-> name on a private network. Docker Compose and Kubernetes are not the public internet, and a server
-> that demands TLS from a container on a bridge network is a server people switch off entirely. The
-> question is now whether somebody untrusted can sit on the wire, not whether the address is loopback,
-> and a real socket to a PostgreSQL reachable only by service name is in the test suite, because a
-> rule about networks should be tested over a network.
+> Also fixed: two `X-Forwarded-For` lines gave a client its own rate-limit bucket; filling the session
+> table logged every client out; another token could end a session it did not open; an idle client
+> could hold HTTP connections without limit; `MCP_REDACT_REQUIRE_REVOKE=1` reported success when its
+> check failed. An independent review before the tag found 17 faults in the first round of these
+> fixes; each is in [`CHANGELOG.md`](CHANGELOG.md) with its query.
 >
-> A resource limit is documented and **not** solved, in [`THREAT_MODEL.md`](THREAT_MODEL.md): 49
-> bytes of SQL make PostgreSQL fold a constant into 5.9 GB of backend memory during planning, and a
-> five second `statement_timeout` does not stop it. The obvious shapes are refused; the general
-> problem is upstream of anything this server can do.
+> The advisory for 0.1.10, [GHSA-xjfm-h4wm-qmp6](https://github.com/Eszetael/postgres-mcp-hardened/security/advisories/GHSA-xjfm-h4wm-qmp6),
+> stayed a draft after 0.1.11 shipped. It is published now.
 >
-> Every change here was reproduced against a running server before being fixed, and each is in
-> [`CHANGELOG.md`](CHANGELOG.md) with the query.
+> Still documented and **not** solved, in [`THREAT_MODEL.md`](THREAT_MODEL.md): 49 bytes of SQL make
+> PostgreSQL fold a constant into 5.9 GB of backend memory during planning, and enough client addresses
+> can fill the connection table; put a reverse proxy with its own limits in front of a public listener.
 >
 > Everything here is 0.1.x because nobody outside this project has run it against their own data.
 
-**The official Postgres MCP server was deprecated in 2024 and still gets 573k downloads a month. Its entire defence is one database-level read-only transaction — and that alone does not stop every write. This is a maintained Rust replacement with defence in depth.**
+**The official Postgres MCP server was deprecated in 2024 and still gets 650k downloads a month. Its entire defence is one database-level read-only transaction — and that alone does not stop every write. This is a maintained Rust replacement with defence in depth.**
 
 A drop-in [Model Context Protocol](https://modelcontextprotocol.io) server that lets an AI agent query PostgreSQL — **read-only, enforced at the database level**, with real SQL validation, timeouts, cost limits, OAuth 2.1, and an audit trail. Speaks **Streamable HTTP** and stdio, and negotiates the MCP revision: `2026-07-28` (current, and the default since upstream released it on 2026-08-03), `2025-11-25`, and `2025-06-18` — what most shipping clients still speak today. A client asks for what it knows; it is not negotiated down.
 
@@ -340,7 +336,7 @@ Beyond unit tests, the repository carries two harnesses that run in CI on every 
 - `--fuzz` — a deterministic fuzzer that mutates a corpus of known writes with transformations
   that do not change SQL meaning (comments, case, dollar-quoting, invisible Unicode, parentheses)
   and asserts that none of them ever becomes an allowed statement.
-- `tests/acceptance.sh` — an end-to-end suite that starts its own PostgreSQL and checks 329
+- `tests/acceptance.sh` — an end-to-end suite that starts its own PostgreSQL and checks 448
   behaviours: every write-bypass reported against the deprecated server (including the
   `COMMIT`/`END` injection), truthful results, schema introspection, protocol conformance,
   configuration mistakes failing loudly, audit tamper detection, fair use under load, and
@@ -689,7 +685,25 @@ and `inet_server_port`, are now refused alongside the catalogue relations, and `
 opens all of them together. Ordinary set-returning functions — `generate_series`, `jsonb_each`,
 `unnest`, `regexp_split_to_table` — carry no such prefix and are unaffected. `current_user`,
 `session_user`, `current_database` and `version` stay readable on purpose: an agent already knows what
-it connected to and as whom.
+it connected to and as whom. `SHOW ALL` lists what `pg_settings` lists and is refused with it.
+
+An operator is a function call written as a symbol, so it follows the same rule: with an allowlist
+active, an operator whose function lies outside `pg_catalog` is refused unless that function is
+named in `MCP_ALLOW_FUNCTIONS`. The built-in operators are unaffected.
+
+The same holds for code a statement runs without naming it. With an allowlist active, a cast to a
+domain whose `CHECK` calls a function outside `pg_catalog` (`SELECT 150::dpeek`), a cast `WITH
+FUNCTION`, a non-built-in default operator class of a column's type (used by `ORDER BY`,
+`DISTINCT`, `GROUP BY`, `UNION`), the input and output functions of a type, a range's helper
+functions, and the functions a view calls are refused, with a message naming the type or view and
+the function. A domain whose `CHECK` uses only built-in functions, enums and composite types are
+unaffected. Row-level security policies are not checked: a policy is the table owner's access
+control, and its functions run as part of it. A generated column runs nothing when it is read.
+
+Functions of the extensions in `MCP_TRUSTED_EXTENSIONS` count as built-in for all three rules
+(called, used as an operator, reached through a type). The default list is `pgcrypto`, `citext`,
+`hstore`, `pg_trgm`, `uuid-ossp`, `ltree`, `cube` and `earthdistance`: code installed by a superuser
+that reads no table. Set the variable to replace the list, or to an empty value to trust none.
 
 ## The corpus of things that got through
 
@@ -810,6 +824,10 @@ defeated in review and are therefore described as depth rather than as boundarie
   a log that has gone away entirely. This is not proof of tampering — an unclean shutdown looks the
   same — but a tamper-*evident* trail owes you the question, not the verdict. Keep the sidecar with
   the log when you archive or move it; deleting it only loses the truncation check, never an entry.
+  With `MCP_AUDIT_HMAC_KEY` the mark carries a MAC, and a mark without a valid one is reported as such
+  in the chain's own `startup` record, as is a keyed log whose mark is missing. A mark without a MAC
+  beside a log written before the key was set (or by 0.1.11) gets a `chain_note` instead: that is
+  what configuring a key looks like.
   The offline verifier is unchanged and still needs an external anchor:
   `--verify-audit <file> --expect-last <hash>`.
   *verified* (acceptance: "a shortened log is noticed at startup, without any external anchor")
@@ -829,7 +847,7 @@ defeated in review and are therefore described as depth rather than as boundarie
 - **Audit:** every tool decision is logged as a tamper-evident, hash-chained JSON line (no raw SQL).
 - **Supply chain:** dependency licences, sources and advisories enforced in CI (`cargo deny`,
   `cargo audit`); a CycloneDX SBOM is attached to every release.
-- **Runtime:** ships as a distroless, non-root container — **14.9 MB to download** (`docker save | gzip`), 38 MB on disk for `linux/amd64` at 0.1.11, built and smoke-tested in CI. Both numbers, because a single one is always the flattering one: `docker images` shows the second, your bandwidth pays the first.
+- **Runtime:** ships as a distroless, non-root container — **15.4 MB to download** (`docker save | gzip`), 40 MB on disk for `linux/amd64` at 0.1.12, built and smoke-tested in CI. Both numbers, because a single one is always the flattering one: `docker images` shows the second, your bandwidth pays the first.
 
 ## Footprint
 
@@ -842,8 +860,8 @@ Rust" claim rather than take it:
 | Resident memory, after 200 requests | 9.4 MB, and flat afterwards |
 | Median request latency | ~8 ms — including the `curl` process the measurement spawns, so the server's own share is lower |
 | Start to first validated statement | 5 ms — median of five `--validate` runs, 5 to 7 ms observed |
-| Binary | 10.7 MB (linux x86_64, 0.1.11). Nothing to install alongside it — no Node, no Python, no shared library we ship. It is *not* statically linked: like any `-gnu` target it uses the system `libc`, `libm` and `libgcc_s`. |
-| Container image | 14.9 MB compressed (`docker save \| gzip`), 38.4 MB unpacked (linux/amd64, 0.1.11), distroless on Debian 13, non-root |
+| Binary | 12.7 MB (linux x86_64, 0.1.12). Nothing to install alongside it — no Node, no Python, no shared library we ship. It is *not* statically linked: like any `-gnu` target it uses the system `libc`, `libm` and `libgcc_s`. |
+| Container image | 15.4 MB compressed (`docker save \| gzip`), 40.4 MB unpacked (linux/amd64, 0.1.12), distroless on Debian 13, non-root |
 
 Two lines here were wrong until 0.1.7. Idle memory said 5.2 MB and measures 7.7 — five starts under
 identical conditions landed within 0.1 MB of one another, so the old figure is not noise, it is a
@@ -886,12 +904,16 @@ Reproduce it with `tests/soak.sh` rather than believing the paragraph.
 | `MCP_SERVER_LABEL` | name shown in the client UI, e.g. `production` → `postgres-mcp-hardened (production)` |
 | `MCP_SHOW_PARTITIONS` | `1` to list partition children as well (hidden by default) |
 | `MCP_ALLOW_FUNCTIONS` | comma-separated catalog functions to permit that we do not know to be read-only |
+| `MCP_TRUSTED_EXTENSIONS` | comma-separated extensions whose functions count as built-in under a surface allowlist (default `pgcrypto,citext,hstore,pg_trgm,uuid-ossp,ltree,cube,earthdistance`; empty = none) |
 | `MCP_SSLROOTCERT` | path to a PEM CA bundle for TLS to PostgreSQL (e.g. the AWS RDS bundle); system and Mozilla roots are trusted by default |
 | `MCP_MAX_INFLIGHT_PER_CLIENT` | max concurrent requests from one client (default 4; `0` disables) |
 | `MCP_RATE_RPM` | per-client request rate limit (default 120/min; `0` disables) |
 | `MCP_RATE_RPM_STDIO` | the same limit for stdio (default 600/min): an agent exploring a schema legitimately makes dozens of calls a minute, but a runaway loop against a production database is still what a DBA fears most |
 | `MCP_CLIENT_ID` | a name for this client in the audit log over stdio, e.g. `claude-desktop@ada-laptop`; without it the identity falls back to the operating system's user and process |
 | `MCP_RATE_BURST` | burst allowance for that limit (default `MCP_RATE_RPM / 4`, min 5) |
+| `MCP_MAX_CONNECTIONS` | TCP connections held open at once over HTTP (default 1024); past it, new ones wait in the kernel backlog and a warning goes to stderr once a minute |
+| `MCP_MAX_CONNECTIONS_PER_IP` | TCP connections from one peer address (default the larger of 8 and `MCP_MAX_CONNECTIONS`/8; with `MCP_TRUST_PROXY=1`, `MCP_MAX_CONNECTIONS`, since every connection then comes from the proxy). The peer is the TCP address, never `X-Forwarded-For`. A new connection past the cap closes that address's longest-idle connection, or is itself closed if all of them are mid-request |
+| `MCP_CONN_TIMEOUT_SECS` | seconds a started request has to produce its first response byte, and seconds a response may make no progress because the client is not reading, before the connection is closed (default 120). A connection waiting for its next request is closed after 15 s (or this value, if smaller), and none lives longer than ten times this value. Over HTTP it must exceed `MCP_STATEMENT_TIMEOUT` by more than 10 s, or the server refuses to start. These bound slow and idle connections from one address; many addresses can still fill `MCP_MAX_CONNECTIONS`, so put a reverse proxy in front of a public listener |
 | `MCP_METRICS_TOKEN` | token required on `/metrics`. Without it, `/metrics` follows whatever the server itself requires: open when the server has no authentication, the bearer token when one is set, and closed when OAuth is configured (a JWT is the wrong shape for a scraper — set this instead) |
 | `MCP_REDACT_REQUIRE_REVOKE` | `1` to refuse to serve while the database still lets the role read a redacted column — turns the setting above from advisory into a guarantee |
 | `MCP_STRUCTURED_CONTENT` | `1` to also return MCP `structuredContent`; off by default because a client that ignores it pays for every result twice. The provenance marker travels inside the object, but the delimiter escaping that protects the text block does not apply — a client that pastes structured output straight into a prompt loses that layer |
