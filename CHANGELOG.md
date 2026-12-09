@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.13 — unreleased — sqlparser 0.64
+## 0.1.13 — 2026-12-09 — sqlparser 0.64
 
 The parser under the validator moves from sqlparser 0.63 to 0.64. A parser upgrade is the riskiest
 change this project makes (0.63 quietly started accepting `ORDER BY ... USING OPERATOR(s.op)`, R15
