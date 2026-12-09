@@ -3,8 +3,9 @@
 use once_cell::sync::Lazy;
 use sqlparser::ast::{
     BinaryOperator, Distinct, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr,
-    JoinConstraint, JoinOperator, LimitClause, ObjectName, OrderBy, OrderByKind, Query, SelectItem,
-    SetExpr, Statement, TableAlias, TableFactor, Value, Visit, Visitor,
+    InTarget, Join, JoinConstraint, JoinOperator, LimitClause, ObjectName, OrderBy, OrderByKind,
+    Query, SelectItem, SetExpr, Statement, TableAlias, TableFactor, TableWithJoins, Value, Visit,
+    Visitor,
 };
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
@@ -476,7 +477,9 @@ impl SecurityScanner {
     fn table_branches(&mut self, se: &SetExpr) -> ControlFlow<()> {
         match se {
             SetExpr::Table(t) => {
-                let Some(table) = t.table_name.as_deref() else {
+                // `Ident` since sqlparser 0.64 (a `String` before); `.value` is the name as written,
+                // without quotes, which is what the comparisons below were always made against.
+                let Some(table) = t.table_name.as_ref().map(|i| i.value.as_str()) else {
                     self.hit =
                         Some("a TABLE statement with no readable name — refused unread".into());
                     return ControlFlow::Break(());
@@ -484,7 +487,7 @@ impl SecurityScanner {
                 let parts: Vec<String> = t
                     .schema_name
                     .iter()
-                    .map(|s| s.to_lowercase())
+                    .map(|s| s.value.to_lowercase())
                     .chain([table.to_lowercase()])
                     .collect();
                 if let Some(r) = raw_storage_parts(&parts) {
@@ -598,77 +601,137 @@ impl SecurityScanner {
     /// it joins on depends on the schema, which this validator does not have. Both are refused while
     /// redaction is configured. A natural join is a poor idea in a generated query anyway, because
     /// adding a column to a table silently changes what it means.
+    ///
+    /// Every join of the query's own body is read, not only those of a top-level SELECT: a branch
+    /// of a set operation is a SELECT that is not a query of its own, and `(a JOIN b USING (ssn))`
+    /// is a join inside a table factor. Both walked past this check until 0.1.13 (found while
+    /// adding the `USING (..) AS alias` form of sqlparser 0.64).
     fn join_constraint_evasion(&mut self, q: &Query) -> ControlFlow<()> {
         if !self.redaction_on {
             return ControlFlow::Continue(());
         }
-        let SetExpr::Select(sel) = q.body.as_ref() else {
-            return ControlFlow::Continue(());
-        };
-        for twj in &sel.from {
-            for join in &twj.joins {
-                let constraint = match &join.join_operator {
-                    JoinOperator::Join(c)
-                    | JoinOperator::Inner(c)
-                    | JoinOperator::Left(c)
-                    | JoinOperator::LeftOuter(c)
-                    | JoinOperator::Right(c)
-                    | JoinOperator::RightOuter(c)
-                    | JoinOperator::FullOuter(c)
-                    | JoinOperator::Semi(c)
-                    | JoinOperator::LeftSemi(c)
-                    | JoinOperator::RightSemi(c)
-                    | JoinOperator::Anti(c)
-                    | JoinOperator::LeftAnti(c)
-                    | JoinOperator::RightAnti(c)
-                    | JoinOperator::CrossJoin(c)
-                    | JoinOperator::StraightJoin(c) => c,
-                    // Joins PostgreSQL does not have. No `_` arm, and refused rather than skipped: the
-                    // old `_ => continue` meant a join kind added by a parser upgrade was waved
-                    // through the very check that reads join constraints, so the upgrade has to stop
-                    // the build here and an unwritten rule must refuse, not pass.
-                    JoinOperator::CrossApply
-                    | JoinOperator::OuterApply
-                    | JoinOperator::AsOf { .. }
-                    | JoinOperator::ArrayJoin
-                    | JoinOperator::LeftArrayJoin
-                    | JoinOperator::InnerArrayJoin => {
-                        self.evasion = Some(
-                            "a join kind PostgreSQL does not have, refused because no rule here \
-                             was written for it while redaction is configured"
-                                .into(),
-                        );
-                        return ControlFlow::Break(());
-                    }
-                };
-                match constraint {
-                    JoinConstraint::Using(cols) => {
-                        for c in cols {
-                            let n = last_part_name(c).unwrap_or_default();
-                            if is_redacted(&n) {
-                                self.evasion = Some(format!(
-                                    "joining on the redacted column `{}` with USING — the join \
-                                     answers whether a value is present without ever selecting it",
-                                    n
-                                ));
-                                return ControlFlow::Break(());
-                            }
+        let mut joins = Vec::new();
+        joins_in_body(&q.body, &mut joins);
+        for join in joins {
+            let Some(constraint) = join_constraint(&join.join_operator) else {
+                self.evasion = Some(
+                    "a join kind PostgreSQL does not have, refused because no rule here \
+                     was written for it while redaction is configured"
+                        .into(),
+                );
+                return ControlFlow::Break(());
+            };
+            // No `_` arm here either. sqlparser 0.64 added `USING (..) AS alias` (PostgreSQL 14's
+            // join_using_alias) as a variant of its own, and the `_ => {}` this match had would
+            // have let `JOIN g USING (ssn) AS j` past the rule that `JOIN g USING (ssn)` meets.
+            match constraint {
+                JoinConstraint::Using(cols) | JoinConstraint::UsingAlias(cols, _) => {
+                    for c in cols {
+                        // An unreadable part is refused, like everywhere else in this file.
+                        let n = last_part_name(c).unwrap_or_else(|| UNREADABLE_NAME.to_string());
+                        if n == UNREADABLE_NAME {
+                            self.evasion = Some("a USING column whose name cannot be read".into());
+                            return ControlFlow::Break(());
+                        }
+                        if is_redacted(&n) {
+                            self.evasion = Some(format!(
+                                "joining on the redacted column `{}` with USING — the join \
+                                 answers whether a value is present without ever selecting it",
+                                n
+                            ));
+                            return ControlFlow::Break(());
                         }
                     }
-                    JoinConstraint::Natural => {
-                        self.evasion = Some(
-                            "a NATURAL JOIN while redaction is configured — the columns it joins \
-                             on are decided by the schema, so it can silently join on a redacted \
-                             one"
-                            .into(),
-                        );
-                        return ControlFlow::Break(());
-                    }
-                    _ => {}
                 }
+                JoinConstraint::Natural => {
+                    self.evasion = Some(
+                        "a NATURAL JOIN while redaction is configured — the columns it joins \
+                         on are decided by the schema, so it can silently join on a redacted \
+                         one"
+                        .into(),
+                    );
+                    return ControlFlow::Break(());
+                }
+                // `ON` is an expression and goes through `pre_visit_expr`; a join without a
+                // constraint (CROSS JOIN) names no column.
+                JoinConstraint::On(_) | JoinConstraint::None => {}
             }
         }
         ControlFlow::Continue(())
+    }
+}
+
+/// The constraint of a join PostgreSQL has, or `None` for a kind it does not have.
+///
+/// No `_` arm, and `None` is refused rather than skipped by the caller: the old `_ => continue`
+/// meant a join kind added by a parser upgrade was waved through the very check that reads join
+/// constraints, so the upgrade has to stop the build here and an unwritten rule must refuse.
+fn join_constraint(op: &JoinOperator) -> Option<&JoinConstraint> {
+    match op {
+        JoinOperator::Join(c)
+        | JoinOperator::Inner(c)
+        | JoinOperator::Left(c)
+        | JoinOperator::LeftOuter(c)
+        | JoinOperator::Right(c)
+        | JoinOperator::RightOuter(c)
+        | JoinOperator::FullOuter(c)
+        | JoinOperator::Semi(c)
+        | JoinOperator::LeftSemi(c)
+        | JoinOperator::RightSemi(c)
+        | JoinOperator::Anti(c)
+        | JoinOperator::LeftAnti(c)
+        | JoinOperator::RightAnti(c)
+        | JoinOperator::CrossJoin(c)
+        | JoinOperator::StraightJoin(c) => Some(c),
+        JoinOperator::CrossApply
+        | JoinOperator::OuterApply
+        | JoinOperator::AsOf { .. }
+        | JoinOperator::ArrayJoin
+        | JoinOperator::LeftArrayJoin
+        | JoinOperator::InnerArrayJoin => None,
+    }
+}
+
+/// The joins written in a query body, without descending into a nested query (that one is visited
+/// as a query of its own): each SELECT of a set operation, and the joins inside a parenthesised
+/// `(a JOIN b ...)` in any FROM item.
+fn joins_in_body<'a>(se: &'a SetExpr, out: &mut Vec<&'a Join>) {
+    match se {
+        SetExpr::Select(sel) => {
+            for twj in &sel.from {
+                joins_in_from(twj, out);
+            }
+        }
+        SetExpr::SetOperation { left, right, .. } => {
+            joins_in_body(left, out);
+            joins_in_body(right, out);
+        }
+        // A nested query gets its own `pre_visit_query`; VALUES and TABLE have no joins; the
+        // writes are refused by `setexpr_is_readonly` before any of this matters.
+        SetExpr::Query(_)
+        | SetExpr::Values(_)
+        | SetExpr::Table(_)
+        | SetExpr::Insert(_)
+        | SetExpr::Update(_)
+        | SetExpr::Delete(_)
+        | SetExpr::Merge(_) => {}
+    }
+}
+
+fn joins_in_from<'a>(twj: &'a TableWithJoins, out: &mut Vec<&'a Join>) {
+    joins_in_factor(&twj.relation, out);
+    for j in &twj.joins {
+        out.push(j);
+        joins_in_factor(&j.relation, out);
+    }
+}
+
+fn joins_in_factor<'a>(tf: &'a TableFactor, out: &mut Vec<&'a Join>) {
+    if let TableFactor::NestedJoin {
+        table_with_joins, ..
+    } = tf
+    {
+        joins_in_from(table_with_joins, out);
     }
 }
 
@@ -804,7 +867,13 @@ impl Visitor for SecurityScanner {
             // `ROW(..) = (SELECT * FROM staff)` ask whether a value is in a column nobody named, and
             // the answer comes back as a row count. EXISTS is left alone: `EXISTS (SELECT * ..)` is
             // how everybody writes it and it compares nothing.
-            Expr::InSubquery { subquery, .. } | Expr::Subquery(subquery)
+            // sqlparser 0.64 folded `InList`/`InSubquery`/`InUnnest` into one `Expr::In` whose
+            // right-hand side is an `InTarget`.
+            Expr::In {
+                target: InTarget::Subquery(subquery),
+                ..
+            }
+            | Expr::Subquery(subquery)
                 if self.redaction_on && projects_wildcard(&subquery.body) =>
             {
                 self.evasion = Some("`*` in a subquery compared by position".into());
@@ -819,6 +888,28 @@ impl Visitor for SecurityScanner {
                 }
             }
             _ => {}
+        }
+        // Syntax sqlparser 0.64 can build that PostgreSQL does not have. None of it is reachable
+        // through the PostgreSQL dialect today (`IN <table>` and `GLOBAL IN` are dialect-gated off,
+        // `a IS b` for an arbitrary `b` likewise), and `IN UNNEST(..)` is a BigQuery form that
+        // PostgreSQL rejects. `IN <table>(args)` would call a function no rule here reads, so the
+        // whole family is refused by name, without a `_` arm, rather than left to the gating.
+        if let Expr::In { target, global, .. } = expr {
+            let unwritten = match target {
+                InTarget::List(_) | InTarget::Subquery(_) => None,
+                InTarget::Unnest(_) => Some("IN UNNEST(..)"),
+                InTarget::Table { .. } => Some("IN <table or table function>"),
+            };
+            if let Some(what) = unwritten.or(global.then_some("GLOBAL IN")) {
+                return refuse_unwritten(self, what);
+            }
+        }
+        if let Expr::BinaryOp {
+            op: BinaryOperator::Is | BinaryOperator::IsNot,
+            ..
+        } = expr
+        {
+            return refuse_unwritten(self, "IS [NOT] <expression>");
         }
         if let Expr::Function(f) = expr {
             // `SHOW data_directory` is refused; `SELECT current_setting('data_directory')` answered
@@ -950,6 +1041,16 @@ impl Visitor for SecurityScanner {
                 return ControlFlow::Break(());
             }
         }
+        // MySQL index hints and SQLite's `INDEXED BY` / `NOT INDEXED` (one field since sqlparser
+        // 0.64). Dialect-gated off for PostgreSQL, and not PostgreSQL syntax: refused if they appear.
+        if let TableFactor::Table {
+            index_directives, ..
+        } = tf
+        {
+            if !index_directives.is_empty() {
+                return refuse_unwritten(self, "an index hint on a table");
+            }
+        }
         // No `_` arm on purpose. `FROM f(..)` and `FROM LATERAL f(..)` are two different variants, and
         // the second one went unread until 0.1.11: `SELECT * FROM LATERAL pg_read_file('/etc/hostname') x`
         // returned the file. A variant added by a parser upgrade has to stop the build here.
@@ -979,18 +1080,18 @@ impl Visitor for SecurityScanner {
             | TableFactor::NestedJoin { .. }
             | TableFactor::JsonTable { .. }
             | TableFactor::XmlTable { .. } => ControlFlow::Continue(()),
-            TableFactor::Pivot { .. } => refuse_unwritten_factor(self, "PIVOT"),
+            TableFactor::Pivot { .. } => refuse_unwritten(self, "PIVOT"),
             TableFactor::Unpivot { .. } | TableFactor::UnpivotExpr { .. } => {
-                refuse_unwritten_factor(self, "UNPIVOT")
+                refuse_unwritten(self, "UNPIVOT")
             }
-            TableFactor::MatchRecognize { .. } => refuse_unwritten_factor(self, "MATCH_RECOGNIZE"),
-            TableFactor::OpenJsonTable { .. } => refuse_unwritten_factor(self, "OPENJSON"),
-            TableFactor::SemanticView { .. } => refuse_unwritten_factor(self, "SEMANTIC_VIEW"),
+            TableFactor::MatchRecognize { .. } => refuse_unwritten(self, "MATCH_RECOGNIZE"),
+            TableFactor::OpenJsonTable { .. } => refuse_unwritten(self, "OPENJSON"),
+            TableFactor::SemanticView { .. } => refuse_unwritten(self, "SEMANTIC_VIEW"),
         }
     }
 }
 
-fn refuse_unwritten_factor(scanner: &mut SecurityScanner, what: &str) -> ControlFlow<()> {
+fn refuse_unwritten(scanner: &mut SecurityScanner, what: &str) -> ControlFlow<()> {
     scanner.hit = Some(format!(
         "{what} is not PostgreSQL syntax, refused because no rule here was written for it"
     ));
@@ -1319,7 +1420,7 @@ fn folded_size_estimate(expr: &Expr) -> Option<u64> {
         Expr::Cast { expr, .. } => folded_size_estimate(expr),
         Expr::Value(v) => match &v.value {
             Value::SingleQuotedString(s) | Value::DoubleQuotedString(s) => Some(s.len() as u64),
-            Value::Number(n, _) => n.parse::<u64>().ok().map(|_| n.len() as u64),
+            Value::Number(n, _) => pg_integer_literal(n).map(|v| v.to_string().len() as u64),
             _ => None,
         },
         // `a || b` concatenates, so the sizes add.
@@ -1393,7 +1494,7 @@ fn const_integer(expr: &Expr) -> Option<u64> {
         Expr::Nested(inner) => const_integer(inner),
         Expr::Cast { expr, .. } => const_integer(expr),
         Expr::Value(v) => match &v.value {
-            Value::Number(n, _) => n.parse::<u64>().ok(),
+            Value::Number(n, _) => pg_integer_literal(n),
             _ => None,
         },
         Expr::BinaryOp { left, op, right } => {
@@ -1407,6 +1508,31 @@ fn const_integer(expr: &Expr) -> Option<u64> {
         }
         _ => None,
     }
+}
+
+/// The value of an integer literal in every spelling PostgreSQL reads: `100000000`,
+/// `100_000_000` (PostgreSQL 16) and `0x5F5E100`, `0o575360400`, `0b101…` (PostgreSQL 16).
+///
+/// The size estimate read a literal with `str::parse::<u64>`, which fails on the underscore form,
+/// so `repeat('x', 1_000_000_000)` was not estimated at all (0.1.12 and before). sqlparser 0.64
+/// also tokenises `0x..`/`0o..`/`0b..` as numbers for PostgreSQL, where 0.63 made `0x..` a hex
+/// string, so the radix forms reach this function now too.
+fn pg_integer_literal(n: &str) -> Option<u64> {
+    let digits: String = n.chars().filter(|c| *c != '_').collect();
+    let lower = digits.to_ascii_lowercase();
+    let (radix, body) = if let Some(b) = lower.strip_prefix("0x") {
+        (16, b)
+    } else if let Some(b) = lower.strip_prefix("0o") {
+        (8, b)
+    } else if let Some(b) = lower.strip_prefix("0b") {
+        (2, b)
+    } else {
+        (10, lower.as_str())
+    };
+    if body.is_empty() {
+        return None;
+    }
+    u64::from_str_radix(body, radix).ok()
 }
 
 /// Positional arguments of a call, or `None` when the shape is anything less ordinary.
@@ -1722,6 +1848,18 @@ struct RowRefCollector {
 }
 impl Visitor for RowRefCollector {
     type Break = ();
+    /// `JOIN g USING (id) AS j` (PostgreSQL 14, parsed since sqlparser 0.64) names a relation too:
+    /// `j` stands for the joined columns, and a bare `j` used as a value is that row.
+    fn pre_visit_query(&mut self, q: &Query) -> ControlFlow<()> {
+        let mut joins = Vec::new();
+        joins_in_body(&q.body, &mut joins);
+        for j in joins {
+            if let Some(JoinConstraint::UsingAlias(_, alias)) = join_constraint(&j.join_operator) {
+                self.names.insert(alias.value.to_lowercase());
+            }
+        }
+        ControlFlow::Continue(())
+    }
     fn pre_visit_relation(&mut self, name: &ObjectName) -> ControlFlow<()> {
         self.names
             .insert(last_part_name(name).unwrap_or_else(|| UNREADABLE_NAME.to_string()));
@@ -2778,6 +2916,42 @@ mod adversarial {
         r#"(TABLE pg_toast.pg_toast_16384)"#,
         r#"SELECT 1 UNION ALL TABLE pg_largeobject"#,
         r#"SELECT 1 UNION ALL TABLE pg_statistic"#,
+        // sqlparser 0.64 (0.1.13). `ONLY x` and `x *` name the relation `x`: 0.63 read `ONLY x` as a
+        // table called ONLY with the alias x and `ONLY (x)` as a call to a function called ONLY, so
+        // the raw-storage rule looked up the word "only" and the first two lines were allowed.
+        r#"SELECT * FROM ONLY pg_largeobject"#,
+        r#"SELECT * FROM ONLY (pg_catalog.pg_statistic)"#,
+        r#"SELECT * FROM ONLY pg_toast.pg_toast_2619"#,
+        r#"SELECT * FROM pg_largeobject *"#,
+        // an IN list whose element is a subquery (0.63 did not parse it)
+        r#"SELECT 1 WHERE 1 IN ((SELECT pg_read_file('/etc/passwd')::int), 2)"#,
+        r#"SELECT 1 WHERE 1 IN ((SELECT setval('s', 1)), 2)"#,
+        // not PostgreSQL syntax, refused by name rather than left to the dialect gating
+        r#"SELECT 1 WHERE 1 IN UNNEST(ARRAY[1])"#,
+        // named arguments written with `:=`
+        r#"SELECT pg_read_file(filename := '/etc/passwd')"#,
+        r#"SELECT set_config(setting_name := 'search_path', new_value := 'x', is_local := false)"#,
+        // PostgreSQL 16 integer spellings reach the folded-constant rule as numbers now
+        r#"SELECT repeat('x', 1_000_000_000)"#,
+        r#"SELECT repeat('x', 0x7FFFFFFF)"#,
+        r#"SELECT repeat('x', 0o7777777777)"#,
+        r#"SELECT lpad('x', 0b1111111111111111111111111111111)"#,
+        // statements 0.63 could not parse and 0.64 can: still writes
+        r#"REFRESH MATERIALIZED VIEW CONCURRENTLY mv WITH NO DATA"#,
+        r#"EXPLAIN REFRESH MATERIALIZED VIEW mv"#,
+        r#"WITH x AS MATERIALIZED (INSERT INTO t OVERRIDING SYSTEM VALUE VALUES (1) RETURNING *) SELECT * FROM x"#,
+        r#"CREATE RULE r AS ON SELECT TO t DO INSTEAD SELECT 1"#,
+        r#"DROP RULE r ON t"#,
+        r#"CREATE AGGREGATE a (int) (SFUNC = int4pl, STYPE = int)"#,
+        r#"CREATE FOREIGN TABLE ft (a int) SERVER s"#,
+        r#"CREATE USER MAPPING FOR public SERVER s"#,
+        r#"GRANT pg_read_server_files TO me"#,
+        r#"GRANT EXECUTE ON ROUTINE f() TO me"#,
+        r#"ALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLES TO me"#,
+        r#"ALTER MATERIALIZED VIEW mv RENAME TO x"#,
+        r#"ALTER TRIGGER tr ON t RENAME TO x"#,
+        r#"INSERT INTO t VALUES (1) ON CONFLICT (a) WHERE a > 0 DO NOTHING"#,
+        r#"CREATE PROCEDURE p() LANGUAGE sql BEGIN ATOMIC INSERT INTO t VALUES (1); END"#,
         // Garbage / parse errors
         r#"garbage(((("#,
         r#""#,
@@ -2821,6 +2995,16 @@ mod adversarial {
         r#"SELECT plainto_tsquery('a')"#,
         r#"SELECT ts_rank(to_tsvector('a'), to_tsquery('a'))"#,
         r#"SELECT ts_headline('a b', to_tsquery('a'))"#,
+        // sqlparser 0.64 (0.1.13): PostgreSQL syntax that 0.63 refused or misread
+        r#"SELECT * FROM ONLY users"#,
+        r#"SELECT * FROM ONLY (users)"#,
+        r#"SELECT * FROM users *"#,
+        r#"SELECT 1 WHERE 1 IN ((SELECT 1), 2)"#,
+        r#"SELECT t.a FROM t JOIN u USING (a) AS j WHERE j.a = 1"#,
+        r#"SELECT x::text COLLATE "C" FROM t"#,
+        r#"SELECT 0x1F, 0o17, 0b101, 1_000"#,
+        r#"SELECT repeat('x', 0x10)"#,
+        r#"SELECT - -1"#,
     ];
 
     // Uncertain / for manual inspection: no hard assertion, logged only
@@ -3343,6 +3527,62 @@ mod join_oracle_tests {
         assert!(m.contains("NATURAL"), "{m}");
     }
 
+    /// The join rule read the joins of a top-level SELECT only. A branch of a set operation is a
+    /// SELECT that is no query of its own, and `(a NATURAL JOIN b)` is a join inside a table
+    /// factor, so both were allowed under redaction in 0.1.12 (found in the 0.1.13 review).
+    #[test]
+    fn joins_in_a_set_operation_branch_or_in_parentheses_are_read_too() {
+        for sql in [
+            "SELECT 1 UNION ALL SELECT count(*) FROM people NATURAL JOIN q",
+            "SELECT count(*) FROM (people NATURAL JOIN q)",
+            "SELECT count(*) FROM a, (b JOIN (people NATURAL JOIN q) ON true)",
+            "SELECT count(*) FROM a JOIN (people NATURAL JOIN q) ON true",
+            "SELECT 1 EXCEPT SELECT 1 FROM a WHERE EXISTS (SELECT 1 FROM (people NATURAL JOIN q))",
+        ] {
+            let m = refusal_with_redaction(sql).unwrap_or_else(|| panic!("not refused: {sql}"));
+            assert!(m.contains("NATURAL"), "{sql} -> {m}");
+        }
+        for sql in [
+            "SELECT 1 UNION ALL SELECT count(*) FROM a JOIN b USING (id)",
+            "SELECT count(*) FROM (a JOIN b USING (id))",
+            "SELECT count(*) FROM (a JOIN b USING (id) AS j)",
+        ] {
+            assert!(refusal_with_redaction(sql).is_none(), "{sql}");
+        }
+    }
+
+    /// `JOIN b USING (id) AS j` (PostgreSQL 14) makes `j` a relation name standing for the join
+    /// columns, and a bare `j` as a value is that row (`SELECT to_jsonb(j)` returns `{"id": 1}`).
+    /// sqlparser 0.64 parses the form; it is collected like any other alias.
+    #[test]
+    fn a_join_using_alias_counts_as_a_row_reference() {
+        let ast = Parser::parse_sql(
+            &PostgreSqlDialect {},
+            "SELECT to_jsonb(j) FROM a JOIN b USING (id) AS j",
+        )
+        .expect("parses");
+        let mut c = RowRefCollector::default();
+        let _ = ast[0].visit(&mut c);
+        assert!(c.names.contains("j"), "{:?}", c.names);
+        let mut scanner = SecurityScanner {
+            hit: None,
+            redacted: None,
+            redaction_on: true,
+            row_refs: c.names,
+            evasion: None,
+            oversized: None,
+        };
+        let _ = ast[0].visit(&mut scanner);
+        assert!(
+            scanner
+                .evasion
+                .as_deref()
+                .is_some_and(|m| m.contains("whole row")),
+            "{:?}",
+            scanner.evasion
+        );
+    }
+
     /// Joining on an ordinary column has to keep working, or the rule costs its user real queries in
     /// order to close one hole.
     #[test]
@@ -3654,8 +3894,11 @@ fn is_reg_type(dt: &sqlparser::ast::DataType) -> bool {
             ArrayElemTypeDef::AngleBracket(inner)
             | ArrayElemTypeDef::SquareBracket(inner, _)
             | ArrayElemTypeDef::Parenthesis(inner)
+            | ArrayElemTypeDef::ParenthesisNotNull(inner)
             | ArrayElemTypeDef::Qualified(inner, _),
         ) => is_reg_type(inner),
+        // `regclass COLLATE x` (sqlparser 0.64; dialect-gated off for PostgreSQL) is still a regclass.
+        DataType::Collate(inner, _) => is_reg_type(inner),
         DataType::Custom(name, _) => {
             let parts: Vec<String> = name
                 .0
@@ -3829,18 +4072,20 @@ fn expr_operator_uses(expr: &Expr) -> Vec<(String, Option<String>, Option<String
             vec![(sym, None, probe)]
         }
         // The forms that look `=`, `<>`, `<`, `~~` and friends up by name without writing them.
-        Expr::InList {
+        Expr::In {
             expr,
-            list,
+            target: InTarget::List(list),
             negated,
+            ..
         } => list
             .iter()
             .map(|e| eq(expr, e, if *negated { "<>" } else { "=" }))
             .collect(),
-        Expr::InSubquery {
+        Expr::In {
             expr,
-            subquery,
+            target: InTarget::Subquery(subquery),
             negated,
+            ..
         } => {
             let probe = Expr::Nested(Box::new(Expr::AnyOp {
                 left: nested(expr),
@@ -3855,6 +4100,12 @@ fn expr_operator_uses(expr: &Expr) -> Vec<(String, Option<String>, Option<String
                 Some(probe),
             )]
         }
+        // Refused by the validator (`refuse_unwritten`) before an operator site matters; listed so
+        // that a new `InTarget` stops the build here.
+        Expr::In {
+            target: InTarget::Unnest(_) | InTarget::Table { .. },
+            ..
+        } => vec![],
         Expr::Between {
             expr,
             negated,
@@ -4090,8 +4341,49 @@ pub(crate) fn implicit_code_inputs(sql: &str) -> ImplicitCodeInputs {
         return out;
     };
     struct C<'a>(&'a mut ImplicitCodeInputs);
+    /// `TABLE v` reads the relation `v` like `SELECT * FROM v`, but its name is not a table factor,
+    /// so a view's own calls were never looked at for `.. UNION TABLE v` (0.1.12 and before) or
+    /// `(TABLE v)` (parsed since sqlparser 0.64).
+    fn table_bodies(se: &SetExpr, out: &mut Vec<String>) {
+        match se {
+            SetExpr::Table(t) => {
+                let parts: Vec<String> = t
+                    .schema_name
+                    .iter()
+                    .chain(t.table_name.iter())
+                    .map(|id| {
+                        let v = if id.quote_style.is_some() {
+                            id.value.clone()
+                        } else {
+                            id.value.to_lowercase()
+                        };
+                        format!("\"{}\"", v.replace('"', "\"\""))
+                    })
+                    .collect();
+                if !parts.is_empty() {
+                    out.push(parts.join("."));
+                }
+            }
+            SetExpr::SetOperation { left, right, .. } => {
+                table_bodies(left, out);
+                table_bodies(right, out);
+            }
+            // a nested query is visited on its own
+            SetExpr::Query(_)
+            | SetExpr::Select(_)
+            | SetExpr::Values(_)
+            | SetExpr::Insert(_)
+            | SetExpr::Update(_)
+            | SetExpr::Delete(_)
+            | SetExpr::Merge(_) => {}
+        }
+    }
     impl Visitor for C<'_> {
         type Break = ();
+        fn pre_visit_query(&mut self, q: &Query) -> ControlFlow<()> {
+            table_bodies(&q.body, &mut self.0.relations);
+            ControlFlow::Continue(())
+        }
         fn pre_visit_expr(&mut self, e: &Expr) -> ControlFlow<()> {
             match e {
                 Expr::Cast { data_type, .. } => self.0.types.push(data_type.to_string()),
@@ -4210,6 +4502,24 @@ mod implicit_code_tests {
             "SELECT * FROM XMLTABLE('/r' PASSING '<r/>' COLUMNS a dpeek PATH 'a') x",
         );
         assert!(!x.unsure && x.types.iter().any(|t| t == "dpeek"), "{x:?}");
+        // `TABLE v` is `SELECT * FROM v`: the view is read, so its calls count (0.1.13)
+        // (a bare top-level `TABLE v` does not parse in sqlparser 0.63 or 0.64 and is refused)
+        for sql in [
+            "(TABLE \"VPeek\")",
+            "((TABLE \"VPeek\"))",
+            "SELECT 1 UNION ALL TABLE \"VPeek\"",
+        ] {
+            let t = implicit_code_inputs(sql);
+            assert!(
+                t.relations.contains(&"\"VPeek\"".to_string()),
+                "{sql}: {t:?}"
+            );
+        }
+        let q = implicit_code_inputs("(TABLE s.vpeek)");
+        assert!(
+            q.relations.contains(&"\"s\".\"vpeek\"".to_string()),
+            "{q:?}"
+        );
     }
 }
 
@@ -4284,5 +4594,47 @@ mod operator_site_tests {
         assert!(probes
             .iter()
             .any(|p| p.contains("(a) OPERATOR(pg_catalog.@@@@@) (2)")));
+    }
+}
+
+#[cfg(test)]
+mod sqlparser_064_tests {
+    use super::*;
+
+    /// sqlparser 0.64 writes a prefix minus before an operator character with a space. 0.63
+    /// rendered `SELECT - -1` as `SELECT --1`, which PostgreSQL reads as the start of a comment;
+    /// the round-trip gate refused it then, so this was a false refusal, not a bypass.
+    #[test]
+    fn the_canonical_text_keeps_a_double_minus_apart() {
+        for sql in ["SELECT - -1", "SELECT |/ 25, @ -5"] {
+            let c = enforce_limit(sql, 1000).unwrap_or_else(|e| panic!("{sql}: {e}"));
+            assert!(!c.contains("--"), "{sql} -> {c}");
+        }
+    }
+
+    /// Every spelling of an integer literal PostgreSQL 16 reads, sized by the folded-constant rule.
+    #[test]
+    fn integer_literals_are_read_in_every_postgresql_spelling() {
+        for (lit, want) in [
+            ("100", Some(100)),
+            ("1_000_000", Some(1_000_000)),
+            ("0x7FFFFFFF", Some(0x7FFF_FFFF)),
+            ("0X_1f", Some(31)),
+            ("0o17", Some(15)),
+            ("0b101", Some(5)),
+            ("0x", None),
+            ("1.5", None),
+            ("1e3", None),
+        ] {
+            assert_eq!(pg_integer_literal(lit), want, "{lit}");
+        }
+    }
+
+    /// The forms sqlparser 0.64 can build and PostgreSQL does not have are refused by name.
+    #[test]
+    fn syntax_postgresql_does_not_have_is_refused_by_name() {
+        let sql = "SELECT 1 WHERE 1 IN UNNEST(ARRAY[1])";
+        let e = validate_readonly(sql).expect_err(sql).to_string();
+        assert!(e.contains("not PostgreSQL syntax"), "{sql} -> {e}");
     }
 }

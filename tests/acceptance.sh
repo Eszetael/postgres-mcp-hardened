@@ -1576,7 +1576,7 @@ CREATE OPERATOR CLASS public.acc_m2_ops DEFAULT FOR TYPE public.acc_m2 USING btr
   OPERATOR 4 pg_catalog.>= (anyenum, anyenum), OPERATOR 5 pg_catalog.> (anyenum, anyenum), FUNCTION 1 public.acc_m2cmp(public.acc_m2, public.acc_m2);
 CREATE TABLE public.acc_m2t (k public.acc_m2); INSERT INTO public.acc_m2t VALUES ('a'), ('b');
 SQL
-for q in "SELECT 150::acc_dpeek" "SELECT '{150}'::acc_dpeek[]" "SELECT acc_dpeek(150)" "SELECT * FROM (VALUES (150::acc_dpeek)) v(x)" "SELECT 'x'::text::acc_mood" "SELECT * FROM acc_vpeek" "SELECT k FROM acc_m2t ORDER BY k" "SELECT DISTINCT k FROM acc_m2t"; do
+for q in "SELECT 150::acc_dpeek" "SELECT '{150}'::acc_dpeek[]" "SELECT acc_dpeek(150)" "SELECT * FROM (VALUES (150::acc_dpeek)) v(x)" "SELECT 'x'::text::acc_mood" "SELECT * FROM acc_vpeek" "(TABLE acc_vpeek)" "SELECT 1 UNION ALL TABLE acc_vpeek" "SELECT k FROM acc_m2t ORDER BY k" "SELECT DISTINCT k FROM acc_m2t"; do
   r=$(tool query "{\"sql\":\"$q\"}" | body)
   case "$r" in ERROR:*"without naming it"*) ok "surface: implicit code refused: $q";; *) no "implicit code ran under the surface: $q" "$r";; esac
 done

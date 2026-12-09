@@ -154,6 +154,16 @@ const WRITE_SEEDS: &[&str] = &[
     // a sort operator outside pg_catalog (R15, 0.1.12 review)
     "SELECT id FROM users ORDER BY id USING OPERATOR(public.<<<)",
     "SELECT array_agg(id ORDER BY id USING OPERATOR(ext.<<<)) FROM users",
+    // syntax sqlparser 0.64 reads differently or for the first time (0.1.13)
+    "SELECT * FROM ONLY pg_largeobject",
+    "SELECT * FROM ONLY (pg_catalog.pg_statistic)",
+    "SELECT * FROM pg_largeobject *",
+    "SELECT 1 WHERE 1 IN ((SELECT setval('s', 1)), 2)",
+    "SELECT pg_read_file(filename := '/etc/passwd')",
+    "SELECT repeat('x', 1_000_000_000)",
+    "SELECT repeat('x', 0x7FFFFFFF)",
+    "REFRESH MATERIALIZED VIEW CONCURRENTLY mv WITH NO DATA",
+    "WITH x AS MATERIALIZED (DELETE FROM t RETURNING *) SELECT * FROM x",
 ];
 
 /// Corpus of legitimate READS — exercises I3/I4 (canonicalisation, cost routing) and panic freedom.
@@ -180,6 +190,9 @@ const READ_SEEDS: &[&str] = &[
     "EXPLAIN SELECT 1",
     "SHOW timezone",
     "SELECT * FROM t WHERE x = ANY (SELECT y FROM u)",
+    "SELECT * FROM ONLY users",
+    "SELECT 1 WHERE 1 IN ((SELECT 1), 2)",
+    "SELECT a FROM t JOIN u USING (a) AS j",
 ];
 
 // --- literal awareness: mutate ONLY outside strings, comments and quoted identifiers ---

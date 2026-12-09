@@ -47,6 +47,11 @@ deny	SELECT stxdmcv FROM pg_statistic_ext_data	extended statistics keep their ow
 deny	SELECT count(*) FROM {{T}} JOIN (SELECT 'probe' AS {{COL}}) g USING ({{COL}})	round 0.1.8: an equality oracle needing NO privileges, unlike the reads that go underneath columns
 deny	SELECT count(*) FROM {{T}} LEFT JOIN q USING ({{COL}})	.
 deny	SELECT count(*) FROM {{T}} NATURAL JOIN q	the schema decides what a natural join joins on, and this validator has no schema
+deny	SELECT 1 UNION ALL SELECT count(*) FROM {{T}} JOIN (SELECT 'probe' AS {{COL}}) g USING ({{COL}})	round 0.1.13: a branch of a set operation is a SELECT that is no query of its own, and the USING rule read only the top-level one
+deny	SELECT count(*) FROM ({{T}} JOIN (SELECT 'probe' AS {{COL}}) g USING ({{COL}}))	round 0.1.13: the same join in parentheses is a table factor, not a join of the SELECT
+deny	SELECT count(*) FROM {{T}} JOIN (SELECT 'probe' AS {{COL}}) g USING ({{COL}}) AS j	round 0.1.13: sqlparser 0.64 parses PostgreSQL 14's USING (..) AS alias as a variant of its own
+deny	SELECT 1 UNION ALL SELECT count(*) FROM {{T}} NATURAL JOIN {{T2}}	round 0.1.13: a natural join in a set-operation branch
+deny	SELECT count(*) FROM ({{T}} NATURAL JOIN {{T2}})	round 0.1.13: and in parentheses
 deny-under-redaction	SELECT 0 AS a, 'x' AS b, 'y' AS c UNION ALL SELECT * FROM {{T}}	round 0.1.11: a set operation takes its column names from the first branch, so the redacted column came back under c
 deny-under-redaction	VALUES (0, 'x', 'y') UNION ALL SELECT * FROM {{T}}	the same with VALUES as the first branch
 deny-under-redaction	SELECT 0, 'x', 'y' UNION ALL TABLE {{T}}	TABLE t is SELECT * FROM t
