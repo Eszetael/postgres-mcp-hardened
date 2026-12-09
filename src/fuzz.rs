@@ -164,6 +164,13 @@ const WRITE_SEEDS: &[&str] = &[
     "SELECT repeat('x', 0x7FFFFFFF)",
     "REFRESH MATERIALIZED VIEW CONCURRENTLY mv WITH NO DATA",
     "WITH x AS MATERIALIZED (DELETE FROM t RETURNING *) SELECT * FROM x",
+    // independent review of 0.1.13
+    "SELECT current_setting(E$$data_directory'--%')",
+    "SELECT vpeek '(1)'",
+    "SELECT repeat('x', '200000000')",
+    "SELECT repeat('x', int '200000000')",
+    "SELECT repeat(repeat('x', '10000'), '20000')",
+    "SELECT current_setting(setting_name := 'data_directory')",
 ];
 
 /// Corpus of legitimate READS — exercises I3/I4 (canonicalisation, cost routing) and panic freedom.
