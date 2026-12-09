@@ -821,8 +821,10 @@ impl Visitor for SecurityScanner {
         if let Expr::TypedString(ts) = expr {
             if let Some(t) = unlisted_typed_literal_type(&ts.data_type) {
                 self.hit = Some(format!(
-                    "a typed literal of type {t} (`{t} '..'`): only built-in types are accepted in \
-                     this form; write CAST('..' AS {t}) instead"
+                    "a typed literal of type {t} (`{t} '..'`): only built-in PostgreSQL types are \
+                     accepted in this form, because the input function of any other type (an \
+                     extension's, a domain's, a composite's) is code this server cannot read; \
+                     write CAST('..' AS {t}) or '..'::{t} instead, which meet the usual rules"
                 ));
                 return ControlFlow::Break(());
             }
@@ -2684,10 +2686,13 @@ pub fn enforce_limit_offset(
     offset: u64,
 ) -> Result<String, ValidationError> {
     if offset > 0 {
-        let ast = parse(sql)?;
+        let mut ast = parse(sql)?;
         if ast.is_empty() {
             return Ok(sql.to_string());
         }
+        // N1 of the 0.1.13 re-review: the paged form skipped this, so PostgreSQL 13 to 15 read
+        // `0x1F` in a paged query as `0 AS x1F`.
+        normalize_numbers(&mut ast[0])?;
         let rendered = format!(
             "SELECT * FROM ({}) AS _mcp_page LIMIT {} OFFSET {}",
             ast[0], max_rows, offset
@@ -2702,6 +2707,39 @@ pub fn enforce_limit_offset(
         ));
     }
     enforce_limit_inner(sql, max_rows)
+}
+
+/// The statement as this server sends it to PostgreSQL without a row cap: the parsed statement,
+/// numbers in decimal, rendered, and re-validated. For the paths that plan the caller's statement
+/// rather than run it (`explain_query` without `analyze`, `simulate_index`), which used to send the
+/// caller's text verbatim (N1 of the 0.1.13 re-review).
+pub fn canonical_text(sql: &str) -> Result<String, ValidationError> {
+    let mut ast = parse(sql)?;
+    if ast.len() != 1 {
+        return Err(ValidationError::MultiStatement);
+    }
+    normalize_numbers(&mut ast[0])?;
+    let rendered = ast[0].to_string();
+    validate_readonly(&rendered)?;
+    Ok(rendered)
+}
+
+/// The first number in `sql` written in a spelling PostgreSQL 13 to 15 read differently from 16
+/// (`0x..`, `0o..`, `0b..`, `1_000`), if any. The fuzzer asserts there is none in any text this
+/// server sends to PostgreSQL.
+pub(crate) fn version_dependent_number(sql: &str) -> Option<String> {
+    let tokens = Tokenizer::new(&PostgreSqlDialect {}, sql).tokenize().ok()?;
+    tokens.into_iter().find_map(|t| match t {
+        Token::Number(n, _)
+            if n.contains('_')
+                || n.len() > 1
+                    && n.starts_with('0')
+                    && n[1..2].chars().all(|c| c.is_ascii_alphabetic()) =>
+        {
+            Some(n)
+        }
+        _ => None,
+    })
 }
 
 /// Rewrites every numeric literal into the spelling all supported PostgreSQL versions read the
@@ -4378,6 +4416,45 @@ const TYPED_LITERAL_BUILTINS: &[&str] = &[
     "daterange",
     "tsrange",
     "tstzrange",
+    // N3 of the 0.1.13 re-review: the types sqlparser knows by keyword (`date '..'` was always
+    // accepted) reach this check as `Custom` names when written `pg_catalog.date '..'` or
+    // `"date" '..'`, and were refused
+    "bool",
+    "boolean",
+    "int2",
+    "int4",
+    "int8",
+    "int",
+    "integer",
+    "smallint",
+    "bigint",
+    "float4",
+    "float8",
+    "real",
+    "numeric",
+    "decimal",
+    "text",
+    "varchar",
+    "char",
+    "character",
+    "bytea",
+    "date",
+    "time",
+    "timetz",
+    "timestamp",
+    "timestamptz",
+    "interval",
+    "json",
+    "jsonb",
+    "uuid",
+    "bit",
+    "point",
+    "line",
+    "lseg",
+    "box",
+    "path",
+    "polygon",
+    "circle",
 ];
 
 /// The name of the first type in `dt` that the `type 'literal'` form may not use, if any.
@@ -5243,6 +5320,18 @@ mod sqlparser_064_tests {
         .expect("canon");
         assert_eq!(c, "SELECT 31, 15, 5, 1000, 1000.5 FROM t LIMIT 16", "{c}");
         assert!(enforce_limit("SELECT 0x1FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF", 1000).is_err());
+        // N1 of the 0.1.13 re-review: the paged form and the uncapped canonical text too
+        let p =
+            enforce_limit_offset("SELECT g, 0x1F, 1_000 FROM t ORDER BY g", 11, 1).expect("paged");
+        assert!(p.contains("31, 1000"), "{p}");
+        assert_eq!(version_dependent_number(&p), None, "{p}");
+        let c = canonical_text("SELECT id FROM t WHERE id < 0x10").expect("canonical");
+        assert_eq!(c, "SELECT id FROM t WHERE id < 16");
+        assert_eq!(
+            version_dependent_number("SELECT 0x10, 1_000, 10, 1.5e3"),
+            Some("0x10".into())
+        );
+        assert_eq!(version_dependent_number("SELECT 10, 1.5e3, 0.5"), None);
     }
 
     /// R1 of the 0.1.13 review: sqlparser 0.64 reads any non-reserved name before a string as a
@@ -5257,6 +5346,10 @@ mod sqlparser_064_tests {
             "SELECT dpeek '150'",
             "SELECT region 'EU'",
             "SELECT dpeek[] '{150}'",
+            "SELECT citext 'a'",
+            "SELECT public.hstore 'a=>1'",
+            "SELECT \"Date\" '2020-01-01'",
+            "SELECT app.date '2020-01-01'",
             "SELECT 1 WHERE cpeek '(150)' IS NULL",
             "SELECT current_setting(E$$data_directory'--%')",
         ] {
@@ -5272,6 +5365,16 @@ mod sqlparser_064_tests {
             "SELECT regconfig 'english'",
             "SELECT xml '<a/>'",
             "SELECT 'EU'::region",
+            // N3 of the 0.1.13 re-review: qualified and quoted spellings of built-in types
+            "SELECT pg_catalog.date '2020-01-01'",
+            "SELECT pg_catalog.int4 '5'",
+            "SELECT pg_catalog.text 'x'",
+            "SELECT pg_catalog.numeric '1.5'",
+            "SELECT pg_catalog.jsonb '{}'",
+            "SELECT pg_catalog.timestamptz '2020-01-01 00:00+00'",
+            "SELECT \"date\" '2020-01-01'",
+            "SELECT CAST('a' AS citext)",
+            "SELECT 'a=>1'::hstore",
         ] {
             assert!(validate_readonly(sql).is_ok(), "{sql}");
         }

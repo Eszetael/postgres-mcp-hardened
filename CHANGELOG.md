@@ -20,8 +20,10 @@ its fixes. Reading the joins found four holes that are in 0.1.12 and earlier, li
   `/*a/*$$ #*/b*/ SELECT current_setting(E$$data_directory'--%' )` allowed (seed 90210331), where
   `E$$data_directory` is read as a type name. The form is now accepted only for built-in types:
   the keyword types 0.63 accepted, the reg* types (which keep their surface rule) and a short list
-  of `pg_catalog` base types (`name`, `inet`, `xid8`, `tsvector`, the range types...). Any other
-  type is refused with a message naming it; `CAST('..' AS t)` and `'..'::t` are unchanged.
+  of `pg_catalog` base types (`name`, `inet`, `xid8`, `tsvector`, the range types...), each also
+  in its `pg_catalog.`-qualified and quoted spelling (`pg_catalog.date '..'`, `"date" '..'`).
+  Any other type, an extension's included (`citext`, `hstore`, `vector`), is refused in this form
+  with a message naming it and pointing to `CAST('..' AS t)` and `'..'::t`, which are unchanged.
 - `IN` is one node, `Expr::In`, whose right-hand side is an `InTarget` (list, subquery, `UNNEST`,
   table). Lists and subqueries keep every rule they had. `IN UNNEST(..)` (BigQuery; PostgreSQL
   rejects it), `IN <table or table function>` and `GLOBAL IN` (both dialect-gated off) are refused by
@@ -38,10 +40,14 @@ its fixes. Reading the joins found four holes that are in 0.1.12 and earlier, li
   too; the reg* recogniser reads through the first two.
 - `TABLE x` keeps its names as identifiers rather than strings. `(TABLE x)` now parses.
 - Integer literals `0x1F`, `0o17` and `0b101` (PostgreSQL 16) are numbers; 0.63 made `0x1F` the bit
-  string `X'1F'`. The canonical text sent to PostgreSQL writes every number in decimal (`31`,
-  `1000` for `1_000`), because PostgreSQL 13 to 15 read `0x1F` as `0 AS x1F` and `1_000` as
-  `1 AS _000`; verified on PostgreSQL 13, where `LIMIT 0x7FFFFFFF` was a database error and now
-  runs.
+  string `X'1F'`. Every integer literal written in hex, octal, binary or with underscores is
+  rewritten in decimal (`31`, `1000` for `1_000`) in each text this server sends to PostgreSQL: the
+  canonical text, the paged form (`offset` > 0), the statement `explain_query` plans without
+  `analyze`, the one `simulate_index` plans, and the operator probes. PostgreSQL 13 to 15 read
+  `0x1F` as `0 AS x1F` and `1_000` as `1 AS _000`. Other numbers (`1.5`, `2e8`) read the same on
+  every version and are sent as written. Verified on PostgreSQL 13, where `LIMIT 0x7FFFFFFF` was a
+  database error and now runs; the paged form was found missing by the re-review and is covered by
+  the fuzzer and an acceptance case now.
 - Named arguments may be written `name := value`, like `=>`. The argument rule of
   `current_setting` now reads named arguments of either spelling, not only the first positional one.
 - Other dialect hooks PostgreSQL turns on in 0.64, each read: `TRIM(FROM x, chars)`, a comparison as
@@ -66,22 +72,34 @@ its fixes. Reading the joins found four holes that are in 0.1.12 and earlier, li
   implicit-code check (its `_` refuses), the reg* recogniser and the operator-site collector; they
   were not re-audited arm by arm in this release.
 
-### The folded-constant estimate, made fail-closed
+### The folded-constant estimate: wider, and still partial
 
 PostgreSQL folds a constant expression while planning, so `repeat('x', 200000000)` costs the
-backend 200 MB before any limit here applies. The estimate read the count only as a plain integer
-literal, so the same statement written any other way went through and built 200 MB on PostgreSQL 17
-(verified by the independent review): `'200000000'`, `2e8::int`, `+200000000`, `int '200000000'`,
-`CAST('200000000' AS int)`, `/`, `%`, `<<`, `abs()`, `greatest()`, a scalar subquery,
-`repeat(repeat('x','10000'),'20000')`, `lpad('x','200000000')`, and `1_000_000_000`. Now, for each
-amplifier the estimate knows (`repeat`, `lpad`, `rpad`, `array_fill`, `replace`), a constant count is
-evaluated through numeric strings, scientific notation, casts, typed literals, signs, arithmetic and
-the common numeric functions, and a constant count it cannot evaluate is refused with a message
-saying so. A count that reads a column is left to run time, where the statement timeout and the
-output cap apply. Nested amplifiers multiply, and a constant call the estimate does not know is
-taken to keep the size of its arguments, so `repeat(upper(repeat('x', 5000)), 5000)` is sized too.
-Not covered: amplification at run time (`string_agg` over `generate_series`), and functions that
-are not on the list.
+backend 200 MB before any limit here applies ([THREAT_MODEL.md, residual risks](THREAT_MODEL.md#residual-risks-unfixed-and-named):
+49 bytes of SQL, 5.9 GB of backend memory). **Constant-folding amplification during planning is
+only partly covered in 0.1.13**; a structural fix is planned for 0.1.14.
+
+What changed: the estimate read a count only as a plain integer literal, so the same statement
+written any other way went through and built 200 MB on PostgreSQL 17 (verified by the independent
+review): `'200000000'`, `2e8::int`, `+200000000`, `int '200000000'`, `CAST('200000000' AS int)`,
+`/`, `%`, `<<`, `abs()`, `greatest()`, `(SELECT 200000000)`, `repeat(repeat('x','10000'),'20000')`,
+`lpad('x','200000000')` and `1_000_000_000`. For `repeat`, `lpad`, `rpad`, `array_fill` and
+`replace`, a count is now evaluated through numeric strings, scientific notation, casts, typed
+literals, signs, arithmetic, the common numeric functions and a scalar `SELECT const`. A count that
+contains no column, parameter, array subscript, field access or subquery over a relation, and that
+the estimate still cannot evaluate, is refused. Anything containing one of those is treated as a
+run-time value and allowed, so `repeat('x', (ARRAY[200000000])[1])` and a count taken from
+`generate_series` are not caught. The unit being repeated is sized when it is a literal, a
+concatenation or a nested amplifier; any other constant call is assumed to be about the size of its
+arguments, which is wrong for calls whose output is larger than their input.
+
+Known gaps, each building about 200 MB on PostgreSQL 17 in the re-review and listed in
+THREAT_MODEL.md: `format` widths (`format('%200000000s', 'x')`, `format('%*s', 200000000, 'x')`),
+`regexp_replace` with a large replacement, a unit whose size the model gets wrong
+(`repeat(md5('x'), 7000000)`, `repeat(version(), 1000000)`, `repeat(format('%1000s','x'), 200000)`),
+array-subscript and `generate_series` counts, and `translate`, `overlay`, `concat_ws` and `to_char`.
+Run-time growth (`string_agg` over `generate_series`) is bounded by the statement timeout, not by
+this check. Until 0.1.14, a memory limit on the database is what bounds the rest.
 
 ### Found while reading the joins (present in 0.1.12 and earlier)
 

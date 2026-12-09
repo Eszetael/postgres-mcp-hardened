@@ -159,6 +159,28 @@ server checks each one rather than assuming it.
   else. Cheap, partial, and honest about being partial: it may still be worth doing, and it is not
   done yet.
 
+  **Status in 0.1.13: done, and still partial.** The validator now refuses, before anything is
+  planned, a constant expression whose folded size it can estimate past the result cap, for
+  `repeat`, `lpad`, `rpad`, `array_fill`, `replace` and `||`. A constant count is evaluated through
+  numeric strings, scientific notation, casts, typed literals, signs, arithmetic, common numeric
+  functions and a scalar `SELECT const`, and a constant count it cannot evaluate is refused. It
+  remains a list of names with a size model, and an independent review of 0.1.13 built 200 MB in
+  the backend on PostgreSQL 17 with forms it does not cover:
+
+  | form | why the estimate misses it |
+  |---|---|
+  | `format('%200000000s', 'x')`, `format('%*s', 200000000, 'x')` | `format` is not on the list; the width lives inside a format string |
+  | `regexp_replace(repeat('x', 5000), 'x', repeat('y', 5000), 'g')` | not on the list (`replace` is) |
+  | `repeat(md5('x'), 7000000)`, `repeat(version(), 1000000)`, `repeat(format('%1000s', 'x'), 200000)` | the unit is a call the estimate does not know; it assumes such a call is about the size of its arguments, which `md5`, `version()` and `format` with a width are not |
+  | `repeat('x', (ARRAY[200000000])[1])` | an array subscript is treated like a column reference, i.e. as a run-time value |
+  | `repeat('x', (SELECT max(g) FROM generate_series(200000000, 200000000) g))` | a subquery over any relation, a set-returning function included, is treated as run time |
+
+  Also outside it: `translate`, `overlay`, `concat_ws` with a large separator, `to_char` with a large
+  pattern, and run-time growth such as `string_agg` over `generate_series` (bounded by the statement
+  timeout, not by this check). The structural fix, refusing by the planner's own notion of a constant
+  rather than by function name, is planned for 0.1.14; until then the memory limit below is what
+  bounds it.
+
   Three repairs were tried and each cost more than it saved, which is why this is written down
   instead of quietly patched:
 
