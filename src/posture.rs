@@ -45,11 +45,15 @@ pub(crate) struct RoleFacts {
 
 /// Privileges the write check does not count as writing, reported as notes (0.1.14 review, item 8).
 /// The read-only transaction and the validator stop each of them; a role meant only to read should
-/// not hold them either.
+/// not hold them either. `has_sequence_privilege` sits inside a CASE because the planner may call it
+/// before the relkind filter, and on anything that is not a sequence it raises 42809 — which made
+/// every check fail, and the fail-closed re-check refuse every query.
 const NOTES_SQL: &str = "SELECT \
      (SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
        WHERE c.relkind = 'S' AND n.nspname NOT IN ('pg_catalog','information_schema') \
-         AND n.nspname NOT LIKE 'pg\\_%' AND has_sequence_privilege(c.oid, 'USAGE')) AS seq_usage, \
+         AND n.nspname NOT LIKE 'pg\\_%' \
+         AND CASE WHEN c.relkind = 'S' THEN has_sequence_privilege(c.oid, 'USAGE') END) \
+       AS seq_usage, \
      (SELECT array_agg(nspname::text ORDER BY nspname) FROM pg_namespace \
        WHERE nspname NOT IN ('pg_catalog','information_schema') AND nspname NOT LIKE 'pg\\_%' \
          AND has_schema_privilege(oid, 'CREATE')) AS create_schemas, \
