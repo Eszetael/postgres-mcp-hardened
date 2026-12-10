@@ -2113,10 +2113,10 @@ fn binary_size(op: &BinaryOperator, l: u64, r: u64) -> u64 {
         B::Multiply => l.saturating_add(r),
         // `numeric ^ numeric` is bounded only by the widest numeric
         B::PGExp | B::BitwiseXor => NUMERIC_MAX_TEXT.max(l.saturating_add(r)),
-        // JSON access returns part of the left operand, rendered as text at most
-        B::Arrow | B::LongArrow | B::HashArrow | B::HashLongArrow | B::HashMinus => {
-            l.saturating_mul(2).saturating_add(SMALL)
-        }
+        // JSON access returns part of the left operand: a chain of `->` never grows it, and the
+        // text `->>` gives adds at most a space after each `:` and `,`
+        B::Arrow | B::HashArrow | B::HashMinus => l,
+        B::LongArrow | B::HashLongArrow => l.saturating_add(l / 2).saturating_add(2),
         // any other operator: geometric, range, text search, network... none of PostgreSQL's
         // own grows faster than its operands
         _ => l.saturating_add(r).saturating_mul(2).saturating_add(SMALL),
@@ -2227,11 +2227,19 @@ fn call_size(name: &ObjectName, args: &[FunctionArg], sub: Option<Sz>) -> Result
         return amplifier_size(&fname, args);
     }
     let mut exprs = arg_exprs(args);
-    // `normalize(s, NFKD)`: the form is a keyword the parser reads as a column name
+    // `normalize(s, NFKD)`: the form is a keyword the parser reads as a column name. In UTF-8,
+    // NFC and NFD grow a text at most threefold and NFKC and NFKD elevenfold (Unicode UAX #15,
+    // "Stability of the normalization forms", maximum expansion factors).
+    let mut normalize_factor = 3u64;
     if builtin && fname == "normalize" && exprs.len() == 2 {
+        normalize_factor = 11;
         if let Expr::Identifier(i) = exprs[1] {
-            if ["nfc", "nfd", "nfkc", "nfkd"].contains(&i.value.to_lowercase().as_str()) {
+            let form = i.value.to_lowercase();
+            if ["nfc", "nfd", "nfkc", "nfkd"].contains(&form.as_str()) {
                 exprs.pop();
+                if form == "nfc" || form == "nfd" {
+                    normalize_factor = 3;
+                }
             }
         }
     }
@@ -2268,6 +2276,17 @@ fn call_size(name: &ObjectName, args: &[FunctionArg], sub: Option<Sz>) -> Result
         known_call_size(&fname, &exprs, &sizes)?
     } else {
         None
+    };
+    let known = match known {
+        None if builtin && fname == "normalize" => Some(
+            sizes
+                .first()
+                .copied()
+                .unwrap_or(0)
+                .saturating_mul(normalize_factor)
+                .saturating_add(SMALL),
+        ),
+        k => k,
     };
     let size = match known {
         Some(s) => s,
@@ -2374,6 +2393,7 @@ const EXTENSION_SIZED: &[&str] = &[
     "st_length",
     "st_npoints",
     "st_makeenvelope",
+    "st_buffer",
     "st_setsrid",
     "st_transform",
     "st_astext",
@@ -2742,6 +2762,36 @@ fn known_call_size(name: &str, args: &[&Expr], b: &[u64]) -> Result<Option<u64>,
         // group can hold the whole input: the input times the groups (+1 for the whole match).
         // The groups are counted as `(` in the pattern; a pattern that is not a literal is
         // counted as if every byte of it opened a group.
+        // jsonb_pretty: a line per value, each indented four spaces per level of nesting
+        "jsonb_pretty" => {
+            let d = args.first().map_or(arg(0), |a| json_depth(a, arg(0)));
+            arg(0)
+                .saturating_mul(d.saturating_mul(4).saturating_add(2))
+                .saturating_add(SMALL)
+        }
+        // jsonb_path_query_array(target, path ..): every item the path selects, and a path can
+        // select every subtree (`$.**`, each byte in at most depth + 1 of them) and repeat a
+        // selection as often as it is written (`$[0, 0, 0]`)
+        "jsonb_path_query_array" => {
+            let d = args.first().map_or(arg(0), |a| json_depth(a, arg(0)));
+            arg(0)
+                .saturating_mul(d.saturating_add(1))
+                .saturating_mul(arg(1).saturating_add(1))
+                .saturating_add(SMALL)
+        }
+        // casefold (PostgreSQL 18): full case folding maps a character to at most three
+        "casefold" => arg(0).saturating_mul(3).saturating_add(SMALL),
+        // ST_Buffer(geometry, radius [, quad_segs or 'quad_segs=N ..']): every vertex can gain a
+        // round join of 4 x quad_segs points (8 by default). Not measured against PostGIS.
+        "st_buffer" => {
+            let k = match args.get(2) {
+                None => 8,
+                Some(a) => buffer_quad_segs(a),
+            };
+            arg(0)
+                .saturating_add(SMALL)
+                .saturating_mul(k.saturating_mul(4).saturating_add(8))
+        }
         "regexp_match" | "regexp_matches" => {
             let groups = args
                 .get(1)
@@ -2792,6 +2842,71 @@ fn known_call_size(name: &str, args: &[&Expr], b: &[u64]) -> Result<Option<u64>,
         },
         _ => return Ok(None),
     }))
+}
+
+/// The deepest nesting of `[` and `{` in a JSON literal (outside its strings), or `whole` (its
+/// size: no deeper than that) when it is not a literal.
+fn json_depth(e: &Expr, whole: u64) -> u64 {
+    let texts = literal_texts(e);
+    if texts.is_empty() {
+        return whole;
+    }
+    texts
+        .iter()
+        .map(|t| {
+            let (mut depth, mut max, mut in_str, mut esc) = (0u64, 0u64, false, false);
+            for c in t.chars() {
+                if in_str {
+                    match (esc, c) {
+                        (true, _) => esc = false,
+                        (false, '\\') => esc = true,
+                        (false, '"') => in_str = false,
+                        _ => {}
+                    }
+                    continue;
+                }
+                match c {
+                    '"' => in_str = true,
+                    '[' | '{' => {
+                        depth += 1;
+                        max = max.max(depth);
+                    }
+                    ']' | '}' => depth = depth.saturating_sub(1),
+                    _ => {}
+                }
+            }
+            max
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+/// The `quad_segs` of an ST_Buffer call's third argument: an integer, or `quad_segs=N` in a
+/// parameter string (8 when the string does not set it). Anything else counts as a million.
+fn buffer_quad_segs(a: &Expr) -> u64 {
+    if let Ok(Num::Val(v)) = const_number(a) {
+        return bytes_of(v.abs());
+    }
+    let texts = literal_texts(a);
+    if texts.is_empty() {
+        return 1_000_000;
+    }
+    texts
+        .iter()
+        .map(|t| {
+            let l = t.to_lowercase();
+            match l.find("quad_segs=") {
+                None => 8,
+                Some(at) => l[at + 10..]
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit())
+                    .collect::<String>()
+                    .parse::<u64>()
+                    .unwrap_or(1_000_000),
+            }
+        })
+        .max()
+        .unwrap_or(8)
 }
 
 /// The size of `format(fmt, args..)`: the format string's own text, plus for each conversion the
@@ -6370,15 +6485,19 @@ mod folded_constant_tests {
     }
 
     /// Fail-closed: a call with constant arguments only is sized from a list, and one that is not
-    /// on it is refused by name — `jsonb_pretty` grows with the square of the nesting depth.
+    /// on it is refused by name (`jsonb_pretty`, which grows with the square of the nesting depth,
+    /// is on the list with that bound).
     #[test]
     fn an_unknown_function_over_constants_is_refused_by_name() {
         for (sql, name) in [
             (
-                "SELECT repeat(jsonb_pretty('[[[[1]]]]'), 40)",
-                "jsonb_pretty",
+                "SELECT repeat(xml_is_well_formed('x')::text, 40)",
+                "xml_is_well_formed",
             ),
-            ("SELECT normalize('x', NFKD)", "normalize"),
+            (
+                "SELECT jsonb_path_query_array_tz('[1]', '$')",
+                "jsonb_path_query_array_tz",
+            ),
             ("SELECT my_func(1)", "my_func"),
             ("SELECT public.my_func()", "my_func"),
         ] {
@@ -7822,6 +7941,34 @@ mod review_0114_tests {
         let t = std::time::Instant::now();
         allowed(&sql);
         assert!(t.elapsed().as_secs_f64() < 2.0, "{:?}", t.elapsed());
+    }
+
+    /// Literal-only calls 0.1.13 allowed, now sized with an honest bound instead of refused.
+    #[test]
+    fn literal_calls_with_a_known_bound_are_sized_not_refused() {
+        for sql in [
+            "SELECT jsonb_pretty('{\"a\": {\"b\": 1}}'::jsonb)",
+            "SELECT jsonb_path_query_array('{\"a\":[1,2,3]}'::jsonb, '$.a[*] ? (@ > 1)')",
+            "SELECT normalize('zażółć', NFC), normalize('x'), normalize('ﷺ', NFKD)",
+            "SELECT casefold('Straße')",
+            "SELECT ST_Buffer(ST_MakePoint(0,0), 10)",
+            "SELECT ST_Buffer(ST_MakePoint(0,0), 10, 'quad_segs=16')",
+            "SELECT '{\"a\":{\"b\":{\"c\":1}}}'::jsonb -> 'a' -> 'b' ->> 'c'",
+            "SELECT '{\"a\":{\"b\":1}}'::jsonb #> '{a,b}'",
+        ] {
+            allowed(sql);
+        }
+        // the same calls past their bound
+        let deep = format!("{}1{}", "[".repeat(2000), "]".repeat(2000));
+        refused(&format!("SELECT jsonb_pretty('{deep}'::jsonb)"));
+        refused(&format!(
+            "SELECT jsonb_path_query_array('{deep}'::jsonb, '$.**')"
+        ));
+        refused("SELECT normalize(repeat('x', 1000000), NFKD)");
+        refused("SELECT casefold(repeat('x', 3000000))");
+        refused("SELECT ST_Buffer(ST_MakePoint(0,0), 10, 1000000)");
+        refused("SELECT ST_Buffer(ST_MakePoint(0,0), 10, upper('quad_segs=8'))");
+        refused("SELECT jsonb_pretty(jsonb_build_array(repeat('x', 3000)))");
     }
 
     // END review_0114_tests
