@@ -755,11 +755,16 @@ fn check_one(w: &mut Watched) -> Result<(), String> {
             _ => now.clone(),
         };
         if !base.is_empty() {
+            let then = if REPORT_ONLY.load(AO::SeqCst) {
+                "Anything beyond it is reported, not refused (MCP_ALLOW_EXCESSIVE_ROLE is set)."
+            } else {
+                "Anything beyond it is refused."
+            };
             eprintln!(
-                "Posture re-check: baseline for the role {} already includes: {}. Anything beyond \
-                 it is refused.",
+                "Posture re-check: baseline for the role {} already includes: {}. {}",
                 facts.user,
-                summarise(&base.values().cloned().collect::<Vec<_>>())
+                summarise(&base.values().cloned().collect::<Vec<_>>()),
+                then
             );
         }
         w.baseline = Some(base);
