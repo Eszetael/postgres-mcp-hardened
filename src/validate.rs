@@ -173,6 +173,7 @@ pub fn validate_readonly(sql: &str) -> Result<(), ValidationError> {
         evasion: None,
         oversized: None,
         folded: FoldedTotal::default(),
+        body_selects: Vec::new(),
     };
     let scope = ConstantCteScope::enter(&ast[0]);
     let _ = ast[0].visit(&mut scanner);
@@ -461,6 +462,8 @@ struct SecurityScanner {
     row_refs: std::collections::HashSet<String>,
     oversized: Option<String>,
     folded: FoldedTotal,
+    /// For each query being walked, its body when that is a plain SELECT (see `pre_visit_query`).
+    body_selects: Vec<Option<usize>>,
     evasion: Option<String>,
     redaction_on: bool,
 }
@@ -782,6 +785,16 @@ impl FoldedTotal {
 impl Visitor for SecurityScanner {
     type Break = ();
     fn pre_visit_query(&mut self, q: &Query) -> ControlFlow<()> {
+        // The scopes column references are sized in (`ColDef`): the CTEs now, the FROM of each
+        // SELECT when it is reached. A plain SELECT body keeps its scope until the query's
+        // ORDER BY and LIMIT have been walked, since those can name its columns too.
+        if let Some(w) = &q.with {
+            push_cte_frame(w);
+        }
+        self.body_selects.push(match q.body.as_ref() {
+            SetExpr::Select(sel) => Some(sel.as_ref() as *const sqlparser::ast::Select as usize),
+            _ => None,
+        });
         self.table_branches(&q.body)?;
         if self.redaction_on {
             if let Some(w) = &q.with {
@@ -807,6 +820,26 @@ impl Visitor for SecurityScanner {
         }
         self.join_constraint_evasion(q)?;
         self.positional_evasion(q)?;
+        ControlFlow::Continue(())
+    }
+    fn post_visit_query(&mut self, q: &Query) -> ControlFlow<()> {
+        if let Some(Some(_)) = self.body_selects.pop() {
+            pop_scope();
+        }
+        if q.with.is_some() {
+            pop_cte_frame();
+        }
+        ControlFlow::Continue(())
+    }
+    fn pre_visit_select(&mut self, sel: &sqlparser::ast::Select) -> ControlFlow<()> {
+        push_select_scope(sel);
+        ControlFlow::Continue(())
+    }
+    fn post_visit_select(&mut self, sel: &sqlparser::ast::Select) -> ControlFlow<()> {
+        let addr = sel as *const sqlparser::ast::Select as usize;
+        if self.body_selects.last() != Some(&Some(addr)) {
+            pop_scope();
+        }
         ControlFlow::Continue(())
     }
     fn post_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
@@ -1763,10 +1796,12 @@ fn size_of_uncached(expr: &Expr) -> Result<Sz, String> {
         Expr::TypedString(ts) => {
             Sz::Bytes(padded_size(&ts.data_type, literal_size(&ts.value.value)))
         }
-        Expr::Identifier(_)
-        | Expr::CompoundIdentifier(_)
-        | Expr::Wildcard(_)
-        | Expr::QualifiedWildcard(..) => Sz::Runtime,
+        // a column of a derived table, CTE or VALUES list is what defines it (`ColDef`)
+        Expr::Identifier(i) => {
+            resolve_column(std::slice::from_ref(i)).map_or(Sz::Runtime, |d| d.sz)
+        }
+        Expr::CompoundIdentifier(v) => resolve_column(v).map_or(Sz::Runtime, |d| d.sz),
+        Expr::Wildcard(_) | Expr::QualifiedWildcard(..) => Sz::Runtime,
         // an element, a slice or a field of a value is never larger than the value
         Expr::CompoundFieldAccess { root, access_chain } => {
             let mut parts = vec![size_of(root)?];
@@ -2100,6 +2135,10 @@ fn subquery_size(q: &Query, whole: &Expr) -> Result<Sz, String> {
                 return size_of(e);
             }
         }
+    }
+    // `(SELECT v FROM (SELECT repeat('x', 8000000) v) s)`: sized through its own FROM
+    if let Some(Sz::Bytes(b)) = in_query_scope(q, |e| size_of(e)).transpose()? {
+        return Ok(Sz::Bytes(b));
     }
     Ok(if is_constant_expr(whole) {
         Sz::RowSourced
@@ -3009,6 +3048,482 @@ fn amplifier_size(name: &str, list: &[FunctionArg]) -> Result<Sz, String> {
     })
 }
 
+/// What a column of a derived table, a CTE, a `VALUES` list or a `LATERAL` subquery stands for.
+///
+/// PostgreSQL pulls such a subquery up into the query that reads it and puts the defining
+/// expression in place of every reference, then folds it: in
+/// `SELECT repeat(v, 120) FROM (SELECT repeat('x', 8000000) v) s` the planner builds
+/// `repeat(repeat('x', 8000000), 120)`, 960 MB, although each piece on its own looks small (review of
+/// 0.1.14, #1: out of a 1 GB limit on PostgreSQL 17). So a reference to such a column is sized,
+/// and evaluated as a count, through what defines it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ColDef {
+    sz: Sz,
+    num: Num,
+}
+
+impl ColDef {
+    const RUNTIME: ColDef = ColDef {
+        sz: Sz::Runtime,
+        num: Num::Runtime,
+    };
+
+    fn of(e: &Expr) -> ColDef {
+        ColDef {
+            sz: size_of(e).unwrap_or(Sz::Runtime),
+            num: const_number(e).unwrap_or(Num::Unknown),
+        }
+    }
+
+    /// Several definitions a name may stand for (a `VALUES` column, both sides of a `UNION`, an
+    /// ambiguous name): the largest, and a constant one wins over a run-time one (fail closed).
+    fn join(self, o: ColDef) -> ColDef {
+        let sz = match (self.sz, o.sz) {
+            (Sz::Bytes(a), Sz::Bytes(b)) => Sz::Bytes(a.max(b)),
+            (Sz::Bytes(a), _) | (_, Sz::Bytes(a)) => Sz::Bytes(a),
+            (Sz::RowSourced, _) | (_, Sz::RowSourced) => Sz::RowSourced,
+            _ => Sz::Runtime,
+        };
+        let num = match (self.num, o.num) {
+            (Num::Unknown, _) | (_, Num::Unknown) => Num::Unknown,
+            (Num::Val(a), Num::Val(b)) => Num::Val(a.max(b)),
+            (Num::Val(a), _) | (_, Num::Val(a)) => Num::Val(a),
+            _ => Num::Runtime,
+        };
+        ColDef { sz, num }
+    }
+}
+
+/// The columns a query hands on, by position; `opaque` when some of them cannot be known (a `*`
+/// over a stored table, a set-returning function).
+#[derive(Debug, Clone, Default)]
+struct Outputs {
+    cols: Vec<(Option<String>, ColDef)>,
+    opaque: bool,
+}
+
+/// The relations of one `FROM`: the columns of those whose columns are known, and the names of
+/// those whose columns are not (a stored table, a set-returning function, a CTE still being read).
+#[derive(Debug, Default)]
+struct Scope {
+    cols: Vec<(Option<String>, String, ColDef)>,
+    opaque: Vec<Option<String>>,
+}
+
+thread_local! {
+    /// The `FROM` scopes around the expression being sized, innermost last.
+    static SCOPES: std::cell::RefCell<Vec<Scope>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The CTEs in reach, innermost `WITH` last; `None` while a CTE is being read (a recursive
+    /// reference), which makes its columns run time.
+    static CTE_FRAMES: std::cell::RefCell<Vec<std::collections::HashMap<String, Option<Outputs>>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    /// The outputs already worked out, by query address, for one scan.
+    static OUTPUT_MEMO: std::cell::RefCell<std::collections::HashMap<usize, Outputs>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+fn lower(i: &sqlparser::ast::Ident) -> String {
+    if i.quote_style.is_some() {
+        i.value.clone()
+    } else {
+        i.value.to_lowercase()
+    }
+}
+
+/// What a column reference stands for, or `None` when it reads data (or cannot be resolved to a
+/// definition). An unqualified name that a known definition could supply takes that definition
+/// even when a stored table in the same `FROM` might also supply it: fail closed.
+fn resolve_column(parts: &[sqlparser::ast::Ident]) -> Option<ColDef> {
+    SCOPES.with(|s| {
+        let scopes = s.borrow();
+        match parts {
+            [name] => {
+                let n = lower(name);
+                for sc in scopes.iter().rev() {
+                    let mut found: Option<ColDef> = None;
+                    for (_, c, d) in &sc.cols {
+                        if *c == n {
+                            found = Some(match found {
+                                Some(f) => f.join(*d),
+                                None => *d,
+                            });
+                        }
+                    }
+                    if found.is_some() {
+                        return found;
+                    }
+                    if !sc.opaque.is_empty() {
+                        return None;
+                    }
+                }
+                None
+            }
+            [rel, col] => {
+                let (r, c) = (lower(rel), lower(col));
+                for sc in scopes.iter().rev() {
+                    let mut found: Option<ColDef> = None;
+                    let mut rel_known = false;
+                    for (rn, cn, d) in &sc.cols {
+                        if rn.as_deref() == Some(r.as_str()) {
+                            rel_known = true;
+                            if *cn == c {
+                                found = Some(match found {
+                                    Some(f) => f.join(*d),
+                                    None => *d,
+                                });
+                            }
+                        }
+                    }
+                    if found.is_some() {
+                        return found;
+                    }
+                    if rel_known || sc.opaque.iter().any(|o| o.as_deref() == Some(r.as_str())) {
+                        return None;
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    })
+}
+
+/// Set-returning functions: their rows are produced at run time, never folded into one value.
+fn returns_rows(name: &str) -> bool {
+    matches!(
+        name,
+        "generate_series"
+            | "generate_subscripts"
+            | "unnest"
+            | "regexp_matches"
+            | "regexp_split_to_table"
+            | "string_to_table"
+            | "jsonb_path_query"
+            | "ts_stat"
+            | "ts_debug"
+    ) || ((name.starts_with("json_") || name.starts_with("jsonb_"))
+        && [
+            "_each",
+            "_each_text",
+            "_array_elements",
+            "_array_elements_text",
+            "_object_keys",
+            "_to_record",
+            "_to_recordset",
+            "_populate_record",
+            "_populate_recordset",
+        ]
+        .iter()
+        .any(|s| name.ends_with(s)))
+        || is_catalog_namespace(name)
+}
+
+/// The scope of a `SELECT`'s `FROM`, built left to right so a `LATERAL` item sees the ones before
+/// it. Pushed onto `SCOPES` while it is built; the caller pops it.
+fn push_select_scope(sel: &sqlparser::ast::Select) {
+    SCOPES.with(|s| s.borrow_mut().push(Scope::default()));
+    for twj in &sel.from {
+        add_table_factor(&twj.relation);
+        for j in &twj.joins {
+            add_table_factor(&j.relation);
+        }
+    }
+}
+
+fn pop_scope() {
+    SCOPES.with(|s| {
+        s.borrow_mut().pop();
+    });
+}
+
+fn add_outputs(rel: Option<String>, alias: &Option<TableAlias>, out: &Outputs) {
+    let renames: Vec<String> = alias
+        .as_ref()
+        .map(|a| a.columns.iter().map(|c| lower(&c.name)).collect())
+        .unwrap_or_default();
+    SCOPES.with(|s| {
+        let mut s = s.borrow_mut();
+        let top = s.last_mut().expect("a scope is pushed");
+        for (i, (name, def)) in out.cols.iter().enumerate() {
+            if let Some(n) = renames.get(i).cloned().or_else(|| name.clone()) {
+                top.cols.push((rel.clone(), n, *def));
+            }
+        }
+        if out.opaque {
+            top.opaque.push(rel);
+        }
+    });
+}
+
+fn add_opaque(rel: Option<String>) {
+    SCOPES.with(|s| {
+        if let Some(top) = s.borrow_mut().last_mut() {
+            top.opaque.push(rel);
+        }
+    });
+}
+
+fn add_table_factor(tf: &TableFactor) {
+    let alias_name = |a: &Option<TableAlias>| a.as_ref().map(|a| lower(&a.name));
+    match tf {
+        TableFactor::Table {
+            name,
+            args: None,
+            alias,
+            ..
+        } => {
+            let cte = match name.0.as_slice() {
+                [one] => one.as_ident().and_then(|i| {
+                    let n = lower(i);
+                    CTE_FRAMES.with(|f| {
+                        f.borrow()
+                            .iter()
+                            .rev()
+                            .find_map(|fr| fr.get(&n).cloned())
+                            .map(|o| (n, o))
+                    })
+                }),
+                _ => None,
+            };
+            match cte {
+                Some((n, Some(out))) => add_outputs(alias_name(alias).or(Some(n)), alias, &out),
+                Some((n, None)) => add_opaque(alias_name(alias).or(Some(n))),
+                None => add_opaque(alias_name(alias).or_else(|| last_part_name(name))),
+            }
+        }
+        TableFactor::Table {
+            name,
+            args: Some(a),
+            alias,
+            ..
+        } => add_function_factor(name, &a.args, alias),
+        TableFactor::Function {
+            name, args, alias, ..
+        } => add_function_factor(name, args, alias),
+        TableFactor::Derived {
+            subquery, alias, ..
+        } => {
+            let out = query_outputs(subquery, false);
+            add_outputs(alias_name(alias), alias, &out);
+        }
+        TableFactor::NestedJoin {
+            table_with_joins, ..
+        } => {
+            add_table_factor(&table_with_joins.relation);
+            for j in &table_with_joins.joins {
+                add_table_factor(&j.relation);
+            }
+        }
+        TableFactor::UNNEST { alias, .. }
+        | TableFactor::TableFunction { alias, .. }
+        | TableFactor::JsonTable { alias, .. }
+        | TableFactor::XmlTable { alias, .. } => add_opaque(alias_name(alias)),
+        _ => add_opaque(None),
+    }
+}
+
+/// A function in `FROM`. One that returns a single value is folded and pulled up like a
+/// derived table (`FROM repeat('x', 8000000) r`); one that returns rows is run time.
+fn add_function_factor(name: &ObjectName, args: &[FunctionArg], alias: &Option<TableAlias>) {
+    let fname = last_part_name(name);
+    let rel = alias
+        .as_ref()
+        .map(|a| lower(&a.name))
+        .or_else(|| fname.clone());
+    let Some(f) = fname else {
+        return add_opaque(rel);
+    };
+    if returns_rows(&f) {
+        return add_opaque(rel);
+    }
+    let sz = call_size(name, args, None).unwrap_or(Sz::Runtime);
+    let num = match sz {
+        Sz::Runtime => Num::Runtime,
+        _ => Num::Unknown,
+    };
+    let col = alias
+        .as_ref()
+        .and_then(|a| a.columns.first().map(|c| lower(&c.name)))
+        .or_else(|| rel.clone());
+    SCOPES.with(|s| {
+        if let Some(top) = s.borrow_mut().last_mut() {
+            if let Some(c) = col {
+                top.cols.push((rel, c, ColDef { sz, num }));
+            }
+        }
+    });
+}
+
+/// Pushes the CTEs of a `WITH` onto `CTE_FRAMES`, reading each in order (a CTE sees the ones
+/// before it). Of a recursive CTE only the non-recursive term is read: the recursive term runs at
+/// execution, from rows, and is run time like a column. The caller pops the frame.
+fn push_cte_frame(with: &sqlparser::ast::With) {
+    let mut frame = std::collections::HashMap::new();
+    for c in &with.cte_tables {
+        frame.insert(lower(&c.alias.name), None);
+    }
+    CTE_FRAMES.with(|f| f.borrow_mut().push(frame));
+    for c in &with.cte_tables {
+        let self_ref = with.recursive && references_relation(&c.query, &lower(&c.alias.name));
+        let mut out = query_outputs(&c.query, self_ref);
+        let renames: Vec<String> = c.alias.columns.iter().map(|d| lower(&d.name)).collect();
+        for (i, (n, _)) in out.cols.iter_mut().enumerate() {
+            if let Some(r) = renames.get(i) {
+                *n = Some(r.clone());
+            }
+        }
+        CTE_FRAMES.with(|f| {
+            if let Some(top) = f.borrow_mut().last_mut() {
+                top.insert(lower(&c.alias.name), Some(out));
+            }
+        });
+    }
+}
+
+fn pop_cte_frame() {
+    CTE_FRAMES.with(|f| {
+        f.borrow_mut().pop();
+    });
+}
+
+/// The columns a query hands on. `non_recursive` keeps only the first term of a `UNION`, for a
+/// CTE in `WITH RECURSIVE`.
+fn query_outputs(q: &Query, non_recursive: bool) -> Outputs {
+    let key = q as *const Query as usize;
+    if let Some(o) = OUTPUT_MEMO.with(|m| m.borrow().get(&key).cloned()) {
+        return o;
+    }
+    if let Some(w) = &q.with {
+        push_cte_frame(w);
+    }
+    let out = body_outputs(&q.body, non_recursive);
+    if q.with.is_some() {
+        pop_cte_frame();
+    }
+    OUTPUT_MEMO.with(|m| m.borrow_mut().insert(key, out.clone()));
+    out
+}
+
+fn body_outputs(se: &SetExpr, non_recursive: bool) -> Outputs {
+    match se {
+        SetExpr::Select(sel) => {
+            push_select_scope(sel);
+            let mut out = Outputs::default();
+            for item in &sel.projection {
+                match item {
+                    SelectItem::UnnamedExpr(e) => {
+                        let name = match e {
+                            Expr::Identifier(i) => Some(lower(i)),
+                            Expr::CompoundIdentifier(v) => v.last().map(lower),
+                            Expr::Function(f) => last_part_name(&f.name),
+                            _ => None,
+                        };
+                        out.cols.push((name, ColDef::of(e)));
+                    }
+                    SelectItem::ExprWithAlias { expr, alias } => {
+                        out.cols.push((Some(lower(alias)), ColDef::of(expr)));
+                    }
+                    // `*` hands on every column in reach, and the unknown ones of stored tables
+                    _ => SCOPES.with(|s| {
+                        if let Some(top) = s.borrow().last() {
+                            for (_, c, d) in &top.cols {
+                                out.cols.push((Some(c.clone()), *d));
+                            }
+                            out.opaque |= !top.opaque.is_empty();
+                        }
+                    }),
+                }
+            }
+            pop_scope();
+            out
+        }
+        SetExpr::Values(v) => {
+            let width = v.rows.iter().map(|r| r.len()).max().unwrap_or(0);
+            let mut out = Outputs::default();
+            for i in 0..width {
+                let mut def: Option<ColDef> = None;
+                for row in &v.rows {
+                    if let Some(e) = row.get(i) {
+                        let d = ColDef::of(e);
+                        def = Some(match def {
+                            Some(x) => x.join(d),
+                            None => d,
+                        });
+                    }
+                }
+                out.cols.push((
+                    Some(format!("column{}", i + 1)),
+                    def.unwrap_or(ColDef::RUNTIME),
+                ));
+            }
+            out
+        }
+        SetExpr::Query(q) => query_outputs(q, non_recursive),
+        SetExpr::SetOperation { left, right, .. } => {
+            let l = body_outputs(left, non_recursive);
+            if non_recursive {
+                return l;
+            }
+            let r = body_outputs(right, false);
+            let mut out = l;
+            for (i, (_, d)) in out.cols.iter_mut().enumerate() {
+                if let Some((_, rd)) = r.cols.get(i) {
+                    *d = d.join(*rd);
+                }
+            }
+            out.opaque |= r.opaque;
+            out
+        }
+        _ => Outputs {
+            cols: Vec::new(),
+            opaque: true,
+        },
+    }
+}
+
+/// Whether a query names a relation (here: a CTE referring to itself).
+fn references_relation(q: &Query, name: &str) -> bool {
+    struct Finder<'a>(&'a str, bool);
+    impl Visitor for Finder<'_> {
+        type Break = ();
+        fn pre_visit_relation(&mut self, r: &ObjectName) -> ControlFlow<()> {
+            if let [one] = r.0.as_slice() {
+                if one.as_ident().map(lower).as_deref() == Some(self.0) {
+                    self.1 = true;
+                    return ControlFlow::Break(());
+                }
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let mut f = Finder(name, false);
+    let _ = q.visit(&mut f);
+    f.1
+}
+
+/// Runs `f` on the one projected expression of a single-`SELECT` query, inside that query's
+/// `WITH` and `FROM` scopes, or returns `None` for any other shape.
+fn in_query_scope<T>(q: &Query, f: impl FnOnce(&Expr) -> T) -> Option<T> {
+    let SetExpr::Select(sel) = q.body.as_ref() else {
+        return None;
+    };
+    let [SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. }] =
+        sel.projection.as_slice()
+    else {
+        return None;
+    };
+    if let Some(w) = &q.with {
+        push_cte_frame(w);
+    }
+    push_select_scope(sel);
+    let r = f(e);
+    pop_scope();
+    if q.with.is_some() {
+        pop_cte_frame();
+    }
+    Some(r)
+}
+
 /// True when an expression reads no column, no parameter and no stored relation, i.e. PostgreSQL
 /// can fold it at plan time (or, for a subquery over rows of its own making, compute it from
 /// constants alone before the first row).
@@ -3047,8 +3562,13 @@ fn is_constant_expr(expr: &Expr) -> bool {
             if self.skip > 0 {
                 return ControlFlow::Continue(());
             }
+            // a column of a derived table or CTE defined by constants is a constant
+            let constant_column = |parts: &[sqlparser::ast::Ident]| {
+                resolve_column(parts).is_some_and(|d| d.sz != Sz::Runtime)
+            };
             let reads = match e {
-                Expr::Identifier(_) | Expr::CompoundIdentifier(_) => true,
+                Expr::Identifier(i) => !constant_column(std::slice::from_ref(i)),
+                Expr::CompoundIdentifier(v) => !constant_column(v),
                 Expr::Value(v) => matches!(v.value, Value::Placeholder(_)),
                 _ => false,
             };
@@ -3115,6 +3635,9 @@ impl ConstantCteScope {
         // start from "all constant" and strike out until nothing changes: a CTE that reads a
         // stored relation, or a CTE that is not constant, is not constant
         SIZE_MEMO.with(|m| *m.borrow_mut() = Some(std::collections::HashMap::new()));
+        SCOPES.with(|m| m.borrow_mut().clear());
+        CTE_FRAMES.with(|m| m.borrow_mut().clear());
+        OUTPUT_MEMO.with(|m| m.borrow_mut().clear());
         CONSTANT_CTES.with(|m| {
             let mut m = m.borrow_mut();
             m.clear();
@@ -3142,6 +3665,9 @@ impl ConstantCteScope {
 impl Drop for ConstantCteScope {
     fn drop(&mut self) {
         SIZE_MEMO.with(|m| *m.borrow_mut() = None);
+        SCOPES.with(|m| m.borrow_mut().clear());
+        CTE_FRAMES.with(|m| m.borrow_mut().clear());
+        OUTPUT_MEMO.with(|m| m.borrow_mut().clear());
         CONSTANT_CTES.with(|m| m.borrow_mut().clear());
     }
 }
@@ -3442,6 +3968,7 @@ fn const_number(expr: &Expr) -> Result<Num, String> {
                 ("greatest" | "coalesce", Some(xs)) if !xs.is_empty() => {
                     Num::Val(xs.iter().cloned().fold(f64::MIN, f64::max))
                 }
+                ("max", Some([a])) | ("min", Some([a])) => Num::Val(*a),
                 ("least", Some(xs)) if !xs.is_empty() => {
                     Num::Val(xs.iter().cloned().fold(f64::MAX, f64::min))
                 }
@@ -3486,18 +4013,14 @@ fn const_number(expr: &Expr) -> Result<Num, String> {
                 _ => Num::Unknown,
             }
         }
-        // `(SELECT 200000000)` is computed once, before the first row: constant for this purpose
-        Expr::Subquery(q) => match q.body.as_ref() {
-            SetExpr::Select(sel)
-                if sel.from.is_empty() && sel.projection.len() == 1 && sel.selection.is_none() =>
-            {
-                match &sel.projection[0] {
-                    SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => {
-                        const_number(e)?
-                    }
-                    _ => Num::Unknown,
-                }
-            }
+        Expr::Identifier(i) => {
+            resolve_column(std::slice::from_ref(i)).map_or(Num::Runtime, |d| d.num)
+        }
+        Expr::CompoundIdentifier(v) => resolve_column(v).map_or(Num::Runtime, |d| d.num),
+        // `(SELECT 200000000)` is computed once, before the first row: constant for this
+        // purpose, and so is `(SELECT n FROM c)` over a constant CTE, read through its FROM
+        Expr::Subquery(q) => match in_query_scope(q, const_number).transpose()? {
+            Some(Num::Val(v)) => Num::Val(v),
             _ if is_constant_expr(expr) => Num::Unknown,
             _ => Num::Runtime,
         },
@@ -5373,6 +5896,7 @@ mod join_oracle_tests {
             evasion: None,
             oversized: None,
             folded: FoldedTotal::default(),
+            body_selects: Vec::new(),
         };
         // `is_redacted` still consults the environment, so the column under test is compared
         // directly here rather than through it.
@@ -5460,6 +5984,7 @@ mod join_oracle_tests {
             evasion: None,
             oversized: None,
             folded: FoldedTotal::default(),
+            body_selects: Vec::new(),
         };
         let _ = ast[0].visit(&mut scanner);
         scanner.evasion.or(scanner.hit)
@@ -5624,6 +6149,7 @@ mod join_oracle_tests {
             evasion: None,
             oversized: None,
             folded: FoldedTotal::default(),
+            body_selects: Vec::new(),
         };
         let _ = ast[0].visit(&mut scanner);
         assert!(
@@ -5654,6 +6180,7 @@ mod join_oracle_tests {
                 evasion: None,
                 oversized: None,
                 folded: FoldedTotal::default(),
+                body_selects: Vec::new(),
             };
             let _ = ast[0].visit(&mut scanner);
             assert!(scanner.evasion.is_none(), "{sql} -> {:?}", scanner.evasion);
@@ -7181,6 +7708,52 @@ mod review_0114_tests {
         refused(&nest("ROW(", ")::text", 29));
         allowed(&nest("ARRAY[", "]::text", 5));
         allowed("SELECT ARRAY[1, 2, 3], ROW(1, 'a'), ARRAY[ARRAY[1, 2], ARRAY[3, 4]]");
+    }
+
+    /// PostgreSQL pulls a derived table, a CTE, a VALUES list or a LATERAL subquery up into the
+    /// query that reads it and folds the result: a reference to such a column is its definition.
+    #[test]
+    fn a_column_of_a_derived_table_is_its_definition() {
+        for sql in [
+            "SELECT length(repeat(v,120)) a, length(repeat(v,120)) b \
+             FROM (SELECT repeat('x',8000000) v) s",
+            "SELECT length(repeat('x', n)) FROM (SELECT 200000000 AS n) s",
+            "WITH c AS (SELECT 200000000 AS n) SELECT length(repeat('x', n)) FROM c",
+            "SELECT length(repeat('x', n)) FROM (VALUES (200000000)) v(n)",
+            "SELECT length(repeat('x', s.n)) FROM t, LATERAL (SELECT 200000000 n) s",
+            "SELECT length(repeat('x', n)) FROM (SELECT 200000000 AS n FROM t) s",
+            "SELECT length(repeat('x', s.n)) FROM t CROSS JOIN (SELECT 200000000 AS n) s WHERE false",
+            "SELECT 1 FROM (SELECT repeat('x', 8000000) v) s ORDER BY repeat(v, 120)",
+            "SELECT repeat(x, 120) FROM (SELECT repeat('x', 8000000)) s(x)",
+            "SELECT repeat(column1, 120) FROM (VALUES (repeat('x', 8000000))) v",
+            "SELECT repeat(a.v, 120) FROM (SELECT * FROM (SELECT repeat('x', 8000000) v) i) a",
+            "SELECT repeat(v, 120) FROM (SELECT repeat('x', 8000000) v UNION ALL SELECT 'y') s",
+            "WITH a AS (SELECT repeat('x', 8000000) v), b AS (SELECT v FROM a) \
+             SELECT repeat(v, 120) FROM b",
+            "WITH RECURSIVE r(n) AS (SELECT 200000000 UNION ALL SELECT n FROM r WHERE false) \
+             SELECT repeat('x', n) FROM r",
+            "SELECT repeat(r, 120) FROM repeat('x', 8000000) r",
+            "SELECT repeat('x', (SELECT n FROM (SELECT 200000000 AS n) s))",
+            "SELECT repeat('x', CASE WHEN true THEN n END) FROM (SELECT 200000000 AS n) s",
+            // ambiguous with a stored table: the constant definition is taken
+            "SELECT lpad('x', n) FROM t, (SELECT 200000000 AS n) s",
+        ] {
+            refused(sql);
+        }
+        for sql in [
+            "SELECT repeat(name, n) FROM (SELECT first_name AS name, 3 AS n FROM t) s",
+            "SELECT repeat('*', n) FROM (VALUES (3), (5)) v(n)",
+            "WITH c AS (SELECT 10 AS n) SELECT repeat('-', (SELECT n FROM c))",
+            "WITH c AS (SELECT 10 AS n) SELECT repeat('-', n) FROM c",
+            "SELECT g, repeat('*', g) FROM generate_series(1, 5) g",
+            "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 10) \
+             SELECT repeat('*', n) FROM r",
+            "SELECT x.id, repeat('-', x.depth) FROM (SELECT id, 2 AS depth FROM t) x",
+            "SELECT repeat(name, 2) FROM t s1, LATERAL (SELECT s1.name AS name) l",
+            "SELECT s.total FROM t JOIN (SELECT id, count(*) AS total FROM t GROUP BY 1) s USING (id)",
+        ] {
+            allowed(sql);
+        }
     }
 
     // END review_0114_tests
