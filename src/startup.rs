@@ -24,6 +24,74 @@ use crate::*;
 ///
 /// It runs in the background: connecting at startup would trade a lazy, diagnosable first connection
 /// for a server that will not start when the database is briefly unavailable.
+/// Under a surface allowlist, functions outside `pg_catalog` are refused unless their extension is
+/// in `MCP_TRUSTED_EXTENSIONS`. B5 found PostGIS, pgvector and TimescaleDB unusable that way — every
+/// `<->`, `ST_*` and `time_bucket` refused — with nothing at start-up saying why or what to set. This
+/// names the installed extensions the allowlist will refuse, once, in the background.
+pub(crate) fn spawn_extension_check() {
+    if !crate::surface::active() {
+        return;
+    }
+    std::thread::spawn(|| {
+        let names = crate::configured_databases();
+        let dbs: Vec<Option<String>> = if names.len() <= 1 {
+            vec![None]
+        } else {
+            names.into_iter().map(Some).collect()
+        };
+        let mut installed: Vec<String> = Vec::new();
+        for db in &dbs {
+            let Ok(v) = crate::query_catalog(
+                "SELECT extname FROM pg_extension WHERE extname <> 'plpgsql' ORDER BY 1",
+                &[],
+                db.as_deref(),
+            ) else {
+                continue; // an unreachable database is reported by everything else
+            };
+            for row in v
+                .get("rows")
+                .and_then(|r| r.as_array())
+                .into_iter()
+                .flatten()
+            {
+                if let Some(n) = row.get("extname").and_then(|x| x.as_str()) {
+                    installed.push(n.to_string());
+                }
+            }
+        }
+        let trusted = crate::tools::trusted_extensions();
+        let missing = untrusted_extensions(&installed, &trusted);
+        if !missing.is_empty() {
+            eprintln!("{}", extension_warning(&missing, &trusted));
+        }
+    });
+}
+
+/// Installed extensions that a surface allowlist will treat as code it cannot see inside.
+fn untrusted_extensions(installed: &[String], trusted: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = installed
+        .iter()
+        .filter(|e| !trusted.iter().any(|t| t.eq_ignore_ascii_case(e)))
+        .cloned()
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn extension_warning(missing: &[String], trusted: &[String]) -> String {
+    let mut suggested: Vec<String> = trusted.to_vec();
+    suggested.extend(missing.iter().cloned());
+    format!(
+        "WARNING: a surface allowlist is set (MCP_ALLOW_SCHEMAS / MCP_ALLOW_TABLES) and these \
+         installed extensions are not in MCP_TRUSTED_EXTENSIONS: {}. Queries that use their \
+         functions, operators or types are refused while the allowlist is active. If you trust \
+         them, set MCP_TRUSTED_EXTENSIONS={}",
+        missing.join(", "),
+        suggested.join(",")
+    )
+}
+
 pub(crate) fn spawn_redaction_verification() {
     if !validate::redaction_configured() {
         return;
@@ -1188,6 +1256,24 @@ mod tests {
             accepted > 1000,
             "only {accepted} strings were accepted by the driver"
         );
+    }
+
+    /// B5: with an allowlist, PostGIS, pgvector and TimescaleDB were refused query by query and
+    /// nothing at start-up said which setting would allow them.
+    #[test]
+    fn extensions_the_allowlist_will_refuse_are_named_with_the_setting_that_allows_them() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let installed = s(&["postgis", "vector", "hstore", "timescaledb"]);
+        let trusted = s(&["pgcrypto", "citext", "hstore"]);
+        let missing = untrusted_extensions(&installed, &trusted);
+        assert_eq!(missing, s(&["postgis", "timescaledb", "vector"]));
+        let w = extension_warning(&missing, &trusted);
+        assert!(w.contains("postgis, timescaledb, vector"), "{w}");
+        assert!(
+            w.contains("MCP_TRUSTED_EXTENSIONS=pgcrypto,citext,hstore,postgis,timescaledb,vector"),
+            "{w}"
+        );
+        assert!(untrusted_extensions(&s(&["hstore"]), &trusted).is_empty());
     }
 
     #[test]

@@ -238,6 +238,7 @@ pub(crate) async fn main() {
     // which hung here long before it could test anything about TLS.
     std::thread::spawn(posture::audit_posture);
     spawn_redaction_verification();
+    startup::spawn_extension_check();
     // After the start-up gate, so the re-check's first look is the baseline the gate accepted.
     posture::spawn_recheck();
     if stdio {
