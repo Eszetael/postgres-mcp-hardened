@@ -79,17 +79,60 @@ fn untrusted_extensions(installed: &[String], trusted: &[String]) -> Vec<String>
     out
 }
 
+/// Extensions whose functions reach outside the database or run arbitrary code: trusting one would
+/// hand a caller a network client, the server's file system or a shell. The warning names them
+/// apart and never puts them in the value it suggests (0.1.14 review: dblink and file_fdw were in
+/// the copy-paste line).
+fn dangerous_extension(name: &str) -> bool {
+    const LISTED: &[&str] = &[
+        "dblink",
+        "postgres_fdw",
+        "file_fdw",
+        "adminpack",
+        "lo",
+        "plsh",
+        "http",
+        "pgsql-http",
+        "pg_net",
+    ];
+    let n = name.to_ascii_lowercase();
+    // Untrusted procedural languages end in `u`: plpython3u, plperlu, pltclu.
+    LISTED.contains(&n.as_str()) || (n.starts_with("pl") && n.ends_with('u'))
+}
+
 fn extension_warning(missing: &[String], trusted: &[String]) -> String {
-    let mut suggested: Vec<String> = trusted.to_vec();
-    suggested.extend(missing.iter().cloned());
-    format!(
+    let (dangerous, ordinary): (Vec<String>, Vec<String>) = missing
+        .iter()
+        .cloned()
+        .partition(|e| dangerous_extension(e));
+    let mut out = format!(
         "WARNING: a surface allowlist is set (MCP_ALLOW_SCHEMAS / MCP_ALLOW_TABLES) and these \
          installed extensions are not in MCP_TRUSTED_EXTENSIONS: {}. Queries that use their \
-         functions, operators or types are refused while the allowlist is active. If you trust \
-         them, set MCP_TRUSTED_EXTENSIONS={}",
-        missing.join(", "),
-        suggested.join(",")
-    )
+         functions, operators or types are refused while the allowlist is active.",
+        missing.join(", ")
+    );
+    if !dangerous.is_empty() {
+        out.push_str(&format!(
+            " Do NOT trust {}: their functions reach other servers, the file system or a shell, \
+             and trusting them would hand that to every caller.",
+            dangerous.join(", ")
+        ));
+    }
+    // Last, so the value ends the line and can be copied as it stands.
+    if !ordinary.is_empty() {
+        let mut suggested: Vec<String> = trusted.to_vec();
+        suggested.extend(ordinary);
+        out.push_str(&format!(
+            " If you trust {}, set MCP_TRUSTED_EXTENSIONS={}",
+            if dangerous.is_empty() {
+                "them"
+            } else {
+                "the others"
+            },
+            suggested.join(",")
+        ));
+    }
+    out
 }
 
 pub(crate) fn spawn_redaction_verification() {
@@ -1274,6 +1317,32 @@ mod tests {
             "{w}"
         );
         assert!(untrusted_extensions(&s(&["hstore"]), &trusted).is_empty());
+    }
+
+    /// 0.1.14 review, item 9: dblink and file_fdw were in the suggested copy-paste value.
+    #[test]
+    fn dangerous_extensions_are_never_in_the_suggested_value() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let trusted = s(&["hstore"]);
+        let missing = s(&["dblink", "file_fdw", "plpython3u", "vector", "lo"]);
+        let w = extension_warning(&missing, &trusted);
+        let suggested = w
+            .split("MCP_TRUSTED_EXTENSIONS=")
+            .nth(1)
+            .unwrap()
+            .split_whitespace()
+            .next()
+            .unwrap();
+        assert_eq!(suggested, "hstore,vector", "{w}");
+        assert!(
+            w.contains("Do NOT trust dblink, file_fdw, plpython3u, lo"),
+            "{w}"
+        );
+        // Only dangerous ones: no suggested value at all.
+        let w = extension_warning(&s(&["postgres_fdw"]), &trusted);
+        assert!(!w.contains("MCP_TRUSTED_EXTENSIONS="), "{w}");
+        assert!(w.contains("Do NOT trust postgres_fdw"), "{w}");
+        assert!(!dangerous_extension("plpgsql") && !dangerous_extension("postgis"));
     }
 
     #[test]
