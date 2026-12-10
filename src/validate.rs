@@ -3603,6 +3603,34 @@ thread_local! {
         std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
+/// The CTE names (of `names`) a query reads as relations.
+fn cte_references(
+    q: &Query,
+    names: &std::collections::HashSet<String>,
+) -> std::collections::HashSet<String> {
+    struct Refs<'a>(
+        &'a std::collections::HashSet<String>,
+        std::collections::HashSet<String>,
+    );
+    impl Visitor for Refs<'_> {
+        type Break = ();
+        fn pre_visit_relation(&mut self, r: &ObjectName) -> ControlFlow<()> {
+            if let [one] = r.0.as_slice() {
+                if let Some(i) = one.as_ident() {
+                    let n = i.value.to_lowercase();
+                    if self.0.contains(&n) {
+                        self.1.insert(n);
+                    }
+                }
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let mut r = Refs(names, std::collections::HashSet::new());
+    let _ = q.visit(&mut r);
+    r.1
+}
+
 /// Records the constant CTEs of a statement for `query_rows_are_constant` and turns on the size
 /// memo for one scan; forgets both when dropped.
 struct ConstantCteScope;
@@ -3645,17 +3673,28 @@ impl ConstantCteScope {
                 m.insert(n.clone(), cols.clone());
             }
         });
-        loop {
-            let mut changed = false;
-            for (n, q, _) in &ctes.0 {
-                let present = CONSTANT_CTES.with(|m| m.borrow().contains_key(n));
-                if present && !query_rows_are_constant(q) {
-                    CONSTANT_CTES.with(|m| m.borrow_mut().remove(n));
-                    changed = true;
-                }
+        // Each body is read once, with every CTE assumed constant; a CTE that is not constant on
+        // its own then makes every CTE that reads it non-constant, followed along the reverse
+        // references. This is the same answer as striking out until nothing changes, in time
+        // linear in the statement (a 2900-CTE chain listed in reverse order took 2.2 s that way).
+        let names: std::collections::HashSet<String> =
+            ctes.0.iter().map(|(n, _, _)| n.clone()).collect();
+        let mut readers: std::collections::HashMap<String, Vec<String>> =
+            std::collections::HashMap::new();
+        let mut queue: Vec<String> = Vec::new();
+        for (n, q, _) in &ctes.0 {
+            for r in cte_references(q, &names) {
+                readers.entry(r).or_default().push(n.clone());
             }
-            if !changed {
-                break;
+            if !query_rows_are_constant(q) {
+                queue.push(n.clone());
+            }
+        }
+        while let Some(n) = queue.pop() {
+            if CONSTANT_CTES.with(|m| m.borrow_mut().remove(&n)).is_some() {
+                if let Some(rs) = readers.get(&n) {
+                    queue.extend(rs.iter().cloned());
+                }
             }
         }
         ConstantCteScope
@@ -7754,6 +7793,35 @@ mod review_0114_tests {
         ] {
             allowed(sql);
         }
+    }
+
+    /// CTE constness follows references in either order, in time linear in the statement.
+    #[test]
+    fn cte_constness_follows_references_in_any_order() {
+        allowed(
+            "WITH RECURSIVE a AS (SELECT n FROM b), b AS (SELECT id AS n FROM t) \
+             SELECT repeat('x', (SELECT max(n) FROM a))",
+        );
+        refused(
+            "WITH RECURSIVE a AS (SELECT n FROM b), b AS (SELECT g AS n FROM \
+             generate_series(200000000, 200000000) g) SELECT repeat('x', (SELECT max(n) FROM a))",
+        );
+        let n = 2900;
+        let chain = (0..n)
+            .rev()
+            .map(|i| {
+                if i == 0 {
+                    "c0 AS (SELECT id AS n FROM t)".to_string()
+                } else {
+                    format!("c{i} AS (SELECT n FROM c{})", i - 1)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!("WITH RECURSIVE {chain} SELECT n FROM c{}", n - 1);
+        let t = std::time::Instant::now();
+        allowed(&sql);
+        assert!(t.elapsed().as_secs_f64() < 2.0, "{:?}", t.elapsed());
     }
 
     // END review_0114_tests
