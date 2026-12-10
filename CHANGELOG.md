@@ -5,10 +5,13 @@
 The release that makes the server safe to run in front of a customer's database: the constant-folding
 size check is rebuilt as a model over every constant subtree, the audit log and the posture check
 fail closed, and a database that stops answering no longer hangs a session. An independent review
-went through the branch in three rounds. Its first-round high-severity findings (size shapes the
-model lacked, a torn audit line, a re-check that failed every time on one query) were found and
-fixed before this release; none of them was in a published version in this form. Round two found
-further size shapes (a scope search, escaped exponents, `ST_Buffer`), also fixed before release.
+went through the branch in three rounds and found constant shapes the first version of the model
+missed: a constant pulled up from a derived table, CTE or `VALUES`; exponents inside array and
+jsonb literals; `regexp_match` capture groups; `bit(n)` text; nested array quoting (round one);
+an outer reference from a nested subquery, escaped exponents and `ST_Buffer` (round two). Each made
+a PostgreSQL 17 backend run out of memory. The first two are also in 0.1.13 and earlier, as part of
+the constant-folding class its advisory (GHSA-v95g-m94v-r9fq) names as only partly covered; all are
+fixed here, and round three found nothing new.
 
 ### Behaviour changes — read before upgrading
 
