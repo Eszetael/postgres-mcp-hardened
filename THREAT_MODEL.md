@@ -185,33 +185,27 @@ server checks each one rather than assuming it.
   guarantee.** The validator sizes plan-time constants against a model and refuses, before anything
   is planned, a statement whose constants it estimates past the result cap (8 MB a value, 32 MB a
   statement) or that calls a function it has no bound for over constants only (refused by name;
-  `MCP_ALLOW_FUNCTIONS` accepts it). The model covers every expression node, a list of built-ins
+  `MCP_ALLOW_FUNCTIONS` accepts it). The model sizes every expression node, a list of built-ins
   with upper bounds on their results (`format` widths, `regexp_replace`, `regexp_match` groups,
-  quoting of nested arrays and rows, numbers with exponents in any literal, `char(n)`, `bit(n)`,
-  `bytea`), calls in `FROM`, and the columns of derived tables, CTEs, `VALUES` and `LATERAL`
-  subqueries, which PostgreSQL pulls up and folds. Of a recursive CTE only the non-recursive term is
-  sized; the recursive term runs at execution. The N2 queries of the 0.1.13 review and the
-  reproducers of the 0.1.14 review are refused before they reach PostgreSQL 17.
+  quoting of nested arrays and rows, numbers with exponents in literals and in text cast to a
+  numeric type, `char(n)`, `bit(n)`, `bytea`), and calls in `FROM`. A column reference to a derived
+  table, a CTE, a `VALUES` list or a `LATERAL` subquery, which PostgreSQL pulls up and folds, is
+  sized through its definition where the validator can bind the name: an unqualified name that a
+  stored table in the same `FROM` might also supply takes the constant definition found further
+  out. A column of a set-returning function, and the recursive term of a recursive CTE, are run
+  time. The N2 queries of the 0.1.13 review and the reproducers of both 0.1.14 review rounds are
+  refused before they reach PostgreSQL 17.
 
-  It is a model, and the last two reviews each found shapes it did not have. It does not bound
-  growth at **run time** from values that come from rows (`repeat(col, n)`, `string_agg` over many
-  rows, a recursive CTE that doubles a string), and a bound in it can be wrong. **What bounds
-  memory is the database:** `statement_timeout`, `work_mem`, and a memory limit on the backend
-  (container `--memory`, a cgroup, `MemoryMax=`). Those remain required.
-
-  Three repairs were tried and each cost more than it saved, which is why this is written down
-  instead of quietly patched:
-
-  | attempt | what breaks |
-  |---|---|
-  | drop `VERBOSE` | `Schema` is VERBOSE-only, and the surface allowlist needs it to tell `public.t` from `other.t` |
-  | plan `SELECT 1 FROM (sql) _x` so unused columns prune | the plan does fall to 1 KB — and the planner prunes the *work* too: `SELECT count(*) FROM bigt` reports cost 0.02 instead of 4167 and lists **no relation at all**, blinding both the cost guard and the surface check |
-  | predict the size from the cheap plan first | `Plan Width` is 32 for `repeat('x', 10)` and 32 for `repeat('x', 1000000000)` — the planner's default guess for text, not the folded size |
-
-  **What bounds it today is the memory limit on the process**, and if you run this where an untrusted
-  caller can reach it, set one: `--memory` on the container, `MemoryMax=` under systemd. The server
-  is refused a listener without authentication anyway, so the caller is someone you gave a token to
-  — but a token is not a promise of good arithmetic.
+  It is a model, and each review round so far has found shapes it did not have; a bound in it can
+  be wrong, and it does not bound growth at **run time** from values that come from rows
+  (`repeat(col, n)`, `string_agg` over many rows, a recursive CTE that doubles a string). Nothing on
+  this side of the connection can: dropping `VERBOSE`, planning a pruned wrapper, or reading the
+  width from a cheap plan were each tried and either blinded the cost guard and the surface check
+  or measured nothing (`Plan Width` is 32 for any text). **What bounds memory is the database, and
+  it remains required:** `statement_timeout`, `work_mem`, and a memory limit on the backend
+  (`--memory` on the container, a cgroup, `MemoryMax=` under systemd). A listener without
+  authentication is refused anyway, so the caller is someone you gave a token to — but a token is
+  not a promise of good arithmetic.
 
 - **A parse failure is not a control, and we relied on one without knowing.** Upgrading `sqlparser`
   from 0.49 to 0.62 showed that several writes were being refused because the old library could not
