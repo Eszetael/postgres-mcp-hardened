@@ -1840,14 +1840,19 @@ case "$r" in *'"count'*) ok "served again once the grant is revoked";; *) no "st
 
 # stdio against a database that stops answering: an error within the budget, then service resumes.
 SPIPE=/tmp/acc_pause_$$; rm -f "$SPIPE"; mkfifo "$SPIPE"
-env DATABASE_URL="$RURL" MCP_STATEMENT_TIMEOUT=2s MCP_POSTURE_RECHECK_SECS=0 "$BIN" --stdio < "$SPIPE" > /tmp/acc_pause_$$.out 2>/dev/null &
+env DATABASE_URL="$RURL" MCP_STATEMENT_TIMEOUT=2s MCP_POSTURE_RECHECK_SECS=0 MCP_MAX_INFLIGHT_PER_CLIENT=1 "$BIN" --stdio < "$SPIPE" > /tmp/acc_pause_$$.out 2>/dev/null &
 SPID=$!; exec 7>"$SPIPE"
 echo '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"query","arguments":{"sql":"SELECT 1"}}}' >&7; sleep 2
 docker pause acc_pg >/dev/null; t0=$(date +%s)
 echo '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"query","arguments":{"sql":"SELECT 2"}}}' >&7
 for _ in $(seq 1 40); do grep -q '"id":2' /tmp/acc_pause_$$.out && break; sleep 0.5; done
 took=$(( $(date +%s) - t0 ))
-docker unpause acc_pg >/dev/null
+# The abandoned request still holds this client's only in-flight slot (MCP_MAX_INFLIGHT_PER_CLIENT=1
+# below); a request that does not touch the database must not need one.
+echo '{"jsonrpc":"2.0","id":4,"method":"tools/list"}' >&7
+for _ in $(seq 1 10); do grep -q '"id":4' /tmp/acc_pause_$$.out && break; sleep 0.5; done
+grep '"id":4' /tmp/acc_pause_$$.out | grep -q '"tools"' && ok "tools/list answers while a request is stuck on the paused database" || no "tools/list refused or stuck behind a paused database" "$(grep '"id":4' /tmp/acc_pause_$$.out | head -c 200)"
+docker unpause acc_pg >/dev/null; sleep 2  # the abandoned worker finishes and frees the slot
 case "$(grep '"id":2' /tmp/acc_pause_$$.out)" in
   *"no answer from the database within"*) ok "stdio answers a paused database with an error within its budget (${took} s)";;
   *) no "stdio hung on a paused database" "after ${took} s: $(tail -c 200 /tmp/acc_pause_$$.out)";; esac
