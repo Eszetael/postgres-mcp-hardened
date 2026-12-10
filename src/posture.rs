@@ -119,7 +119,9 @@ fn is_sampled(scanned: u64) -> bool {
     scanned > WRITE_SCAN_BOUND
 }
 
-/// The write check as one aggregate: counts, not a listing.
+/// The write check as one aggregate: counts, not a listing. `examples` comes back as JSON because
+/// the row decoder has no branch for `text[]`: as an array it decoded to null, and the "for example"
+/// in the refusal had never once appeared (found in the 0.1.14 live run).
 fn writable_sql() -> String {
     format!(
         "WITH m AS ( \
@@ -147,7 +149,8 @@ fn writable_sql() -> String {
              FROM s) \
          SELECT count(*) AS scanned, \
                 count(*) FILTER (WHERE can_write) AS writable, \
-                (array_agg(nspname || '.' || relname) FILTER (WHERE can_write))[1:3] AS examples \
+                to_json((array_agg(nspname || '.' || relname) FILTER (WHERE can_write))[1:3]) \
+                    AS examples \
          FROM w",
         limit = WRITE_SCAN_BOUND + 1
     )
