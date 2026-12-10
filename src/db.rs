@@ -195,18 +195,23 @@ pub(crate) fn build_tls() -> Result<PgTls, String> {
             ));
         }
     }
-    eprintln!(
-        "TLS: {} trust anchors ({})",
-        roots.len(),
-        match &private_ca {
-            Some(p) => format!(
-                "ONLY the CA in {} — the system store and the bundled Mozilla roots are not \
-                 trusted for this connection",
-                p
-            ),
-            None => "system + bundled Mozilla roots".to_string(),
-        }
-    );
+    // Once per process: the trust store does not change, and B4 found the line repeated after every
+    // failed connection (each diagnosis builds a TLS config), burying the error it came with.
+    static TOLD: std::sync::Once = std::sync::Once::new();
+    TOLD.call_once(|| {
+        eprintln!(
+            "TLS: {} trust anchors ({})",
+            roots.len(),
+            match &private_ca {
+                Some(p) => format!(
+                    "ONLY the CA in {} — the system store and the bundled Mozilla roots are not \
+                     trusted for this connection",
+                    p
+                ),
+                None => "system + bundled Mozilla roots".to_string(),
+            }
+        )
+    });
     let cfg = rustls::ClientConfig::builder()
         .with_root_certificates(roots)
         .with_no_client_auth();
@@ -595,7 +600,15 @@ pub(crate) fn pool_error_detail(db: Option<&str>) -> String {
         Err(e) => return e,
     };
     match cfg.connect(tls) {
-        Ok(_) => "connection pool exhausted — too many concurrent queries".to_string(),
+        // A fresh connection works, so the pool's own wait ran out. B4 showed this during a paused
+        // database, where "too many concurrent queries" was untrue: the pooled connections were all
+        // waiting on a server that had stopped answering.
+        Ok(_) => format!(
+            "no database connection became free within {} s — either every connection is busy \
+             with other queries, or the database accepts connections but has stopped answering \
+             on them (overloaded or paused); retry shortly",
+            POOL_GET_TIMEOUT.as_secs()
+        ),
         Err(e) => {
             eprintln!("DB CONNECT FAILED: {}", e); // full message only to the server log
             if let Some(db) = e.as_db_error() {
@@ -699,6 +712,22 @@ pub(crate) fn pool_error_detail(db: Option<&str>) -> String {
                          driver split the string at the wrong place. Percent-encode it: @ becomes \
                          %40, : becomes %3A, / becomes %2F, # becomes %23. `MCP_PASSWORD_FILE` \
                          avoids the problem entirely by keeping the password out of the URL."
+                            .to_string()
+                    } else if d.contains("connection refused") {
+                        // B4: a database container that had been stopped produced the advice
+                        // about sslmode and private CAs below, which sends the operator looking
+                        // for a certificate problem that does not exist.
+                        format!(
+                            "cannot connect to PostgreSQL: connection refused — nothing is \
+                             listening at that host and port (the database is down or restarting, \
+                             or the port is wrong){}",
+                            reachability_hint(&url)
+                                .map(|h| format!(". {}", h))
+                                .unwrap_or_default()
+                        )
+                    } else if d.contains("timed out") || d.contains("timeout") {
+                        "cannot connect to PostgreSQL: the connection attempt timed out — the host \
+                         does not answer (down, unreachable, or a firewall dropping packets)"
                             .to_string()
                     } else {
                         format!(

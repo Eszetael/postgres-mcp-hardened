@@ -855,12 +855,49 @@ pub(crate) fn friendly_pg_error_for(e: &postgres::Error, sql: Option<&str>) -> S
             "57014" => "statement timeout exceeded — add a LIMIT or narrow the query",
             "25006" => "read-only transaction: writes are not permitted",
             "53300" => "too many connections — try again shortly",
+            // B4: a restart or `pg_terminate_backend` came back as a bare "database error", which
+            // reads as something wrong with the query.
+            "57P01" => {
+                "the database ended this connection (administrator command, restart or failover) \
+                 — retry"
+            }
+            "57P02" => "the database server crashed and is restarting — retry shortly",
+            "57P03" => "the database is starting up or shutting down — retry shortly",
             _ => "database error",
         };
         format!("{} [SQLSTATE {}]", msg, code)
+    } else if connection_lost(e) {
+        // B4: a backend killed by the OOM killer, or the whole server killed, was reported as a
+        // "protocol error", which suggests a bug in the client rather than a database that went away.
+        "the connection to the database was lost during the request (the backend was killed, the \
+         server restarted, or the network dropped) — retry"
+            .to_string()
     } else {
         "database connection/protocol error".to_string()
     }
+}
+
+/// Whether a non-SQL error means the connection went away under the request.
+fn connection_lost(e: &postgres::Error) -> bool {
+    if e.is_closed() {
+        return true;
+    }
+    let mut detail = e.to_string();
+    let mut src = std::error::Error::source(e);
+    while let Some(s) = src {
+        detail.push(' ');
+        detail.push_str(&s.to_string());
+        src = s.source();
+    }
+    let d = detail.to_ascii_lowercase();
+    [
+        "unexpected eof",
+        "connection reset",
+        "broken pipe",
+        "connection closed",
+    ]
+    .iter()
+    .any(|k| d.contains(k))
 }
 
 /// The identifier PostgreSQL names in an "X does not exist" message.
