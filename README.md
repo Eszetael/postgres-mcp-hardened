@@ -164,10 +164,10 @@ hidden, in [`THREAT_MODEL.md`](THREAT_MODEL.md).
 
 ## Latest release
 
-Version 0.1.12 is our own second audit of the published 0.1.11: it closes bypasses of the schema
-allowlist and of the audit log's own protection ([GHSA-cxv3-jw58-9gr9](https://github.com/Eszetael/postgres-mcp-hardened/security/advisories/GHSA-cxv3-jw58-9gr9)),
-and if you shipped audit logs from 0.1.11 or older to a log collector, rotate the database password.
-Details, with every query, in [`CHANGELOG.md`](CHANGELOG.md#0112--2026-11-23--a-second-audit-of-the-published-0111); if you run 0.1.11 or older, upgrade.
+Version 0.1.13 closes the bypasses found in 0.1.12 and older ([GHSA-v95g-m94v-r9fq](https://github.com/Eszetael/postgres-mcp-hardened/security/advisories/GHSA-v95g-m94v-r9fq), Moderate 5.4):
+a redaction equality oracle through `USING`/`NATURAL` joins, the `ONLY` and `t *` raw-storage bypass, `TABLE v` slipping past `MCP_ALLOW_SCHEMAS`,
+and size-estimate bypasses through other integer spellings. Constant-folding amplification is still only partly covered; the structural fix is planned for 0.1.14
+([`THREAT_MODEL.md`](THREAT_MODEL.md) residual risks). Details, with every query, in [`CHANGELOG.md`](CHANGELOG.md#0113--2026-12-09--sqlparser-064); if you run 0.1.12 or older, upgrade.
 
 ## `postgres-mcp-hardened` vs the archived original
 
