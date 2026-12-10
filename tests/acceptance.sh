@@ -1359,12 +1359,13 @@ case "$r" in ERROR:*) no "regexp_split_to_table was refused" "$r";; *) ok "and s
 # A function body is invisible to the planner: `SELECT f()` plans to a bare Result node while the
 # body reads whatever it likes. With SECURITY DEFINER it reads it as the owner, defeating the role
 # privileges this project calls the real boundary. Both demonstrated in review; both refused now.
+# Since 0.1.14 a call with constant arguments only meets the unknown-function rule first; either refusal passes.
 r=$(tool query '{"sql":"SELECT public.acc_hidden_ssn()"}' | body)
-case "$r" in *"cannot see inside"*) ok "a function the planner cannot see into is refused";; *) no "FUNCTION READ OUTSIDE THE SURFACE" "$r";; esac
+case "$r" in *"cannot see inside"*|*"constant arguments only"*) ok "a function the planner cannot see into is refused";; *) no "FUNCTION READ OUTSIDE THE SURFACE" "$r";; esac
 r=$(tool query '{"sql":"SELECT * FROM public.acc_definer_leak()"}' | body)
-case "$r" in *"cannot see inside"*) ok "a SECURITY DEFINER function is refused";; *) no "SECURITY DEFINER BYPASSED THE SURFACE" "$r";; esac
+case "$r" in *"cannot see inside"*|*"constant arguments only"*) ok "a SECURITY DEFINER function is refused";; *) no "SECURITY DEFINER BYPASSED THE SURFACE" "$r";; esac
 r=$(tool query '{"sql":"SELECT * FROM LATERAL public.acc_definer_leak() z"}' | body)
-case "$r" in *"cannot see inside"*) ok "a SECURITY DEFINER function behind LATERAL is refused";; *) no "LATERAL BYPASSED THE SURFACE" "$r";; esac
+case "$r" in *"cannot see inside"*|*"constant arguments only"*) ok "a SECURITY DEFINER function behind LATERAL is refused";; *) no "LATERAL BYPASSED THE SURFACE" "$r";; esac
 # ts_stat runs its argument as a query, so a table off the list was readable as lexemes.
 r=$(tool query "{\"sql\":\"SELECT * FROM ts_stat('select to_tsvector(''simple'', person) from salaries')\"}" | body)
 case "$r" in *"runs SQL passed as text"*) ok "a function that runs SQL from a string is refused";; *) no "ts_stat READ A TABLE OUTSIDE THE SURFACE" "$r";; esac
@@ -1584,7 +1585,7 @@ CREATE TABLE public.acc_m2t (k public.acc_m2); INSERT INTO public.acc_m2t VALUES
 SQL
 for q in "SELECT 150::acc_dpeek" "SELECT '{150}'::acc_dpeek[]" "SELECT acc_dpeek(150)" "SELECT * FROM (VALUES (150::acc_dpeek)) v(x)" "SELECT 'x'::text::acc_mood" "SELECT * FROM acc_vpeek" "(TABLE acc_vpeek)" "SELECT 1 UNION ALL TABLE acc_vpeek" "SELECT k FROM acc_m2t ORDER BY k" "SELECT DISTINCT k FROM acc_m2t"; do
   r=$(tool query "{\"sql\":\"$q\"}" | body)
-  case "$r" in ERROR:*"without naming it"*) ok "surface: implicit code refused: $q";; *) no "implicit code ran under the surface: $q" "$r";; esac
+  case "$r" in ERROR:*"without naming it"*|ERROR:*"constant arguments only"*) ok "surface: implicit code refused: $q";; *) no "implicit code ran under the surface: $q" "$r";; esac
 done
 for q in "SELECT 5::acc_dpos" "SELECT 'ok'::acc_mood" "SELECT id FROM customers ORDER BY name"; do
   r=$(tool query "{\"sql\":\"$q\"}" | body)
