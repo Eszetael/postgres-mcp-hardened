@@ -1787,7 +1787,16 @@ fn size_of_uncached(expr: &Expr) -> Result<Sz, String> {
         Expr::Nested(inner) => size_of(inner)?,
         Expr::Cast {
             expr, data_type, ..
-        } => gate(&[size_of(expr)?], |b| padded_size(data_type, b[0])),
+        } => {
+            let computed = computed_text(expr);
+            gate(&[size_of(expr)?], |b| {
+                padded_size(data_type, b[0]).saturating_add(if computed {
+                    numbers_in(data_type, b[0])
+                } else {
+                    0
+                })
+            })
+        }
         Expr::Collate { expr, .. } => size_of(expr)?,
         Expr::Value(v) => match &v.value {
             Value::Placeholder(_) => Sz::Runtime,
@@ -1962,7 +1971,24 @@ fn literal_size(v: &Value) -> u64 {
         Value::HexStringLiteral(h) => (h.len() as u64).saturating_mul(4),
         _ => len,
     };
-    shown.saturating_add(exponent_expansion(&text))
+    // The text as written and as decoded (`E'..'`, `U&'..'`), each with `\` and `"` removed: an
+    // array or record literal unescapes `{1\e131071}` and `{"1e131071"}` into a number, and a
+    // backslash in the right place hid 6000 of them (round 2 of the 0.1.14 review).
+    let mut texts = vec![text.clone()];
+    match v {
+        Value::EscapedStringLiteral(s) => texts.push(decode_c_escapes(s)),
+        Value::UnicodeStringLiteral(s) => texts.push(decode_unicode_escapes(s)),
+        _ => {}
+    }
+    let expanded = texts
+        .iter()
+        .map(|t| {
+            let bare: String = t.chars().filter(|c| *c != '\\' && *c != '"').collect();
+            exponent_expansion(&bare)
+        })
+        .max()
+        .unwrap_or(0);
+    shown.saturating_add(expanded)
 }
 
 /// What the numbers with an exponent in a text add when read as `numeric`. A number counts only
@@ -2008,6 +2034,86 @@ fn exponent_expansion(text: &str) -> u64 {
         }
     }
     total
+}
+
+/// Whether an expression builds text at run of the planner rather than spelling it: a
+/// concatenation or a text function. Its exponents cannot be read the way a literal's can.
+fn computed_text(e: &Expr) -> bool {
+    match e {
+        Expr::Nested(i) | Expr::Cast { expr: i, .. } => computed_text(i),
+        Expr::BinaryOp { op, .. } => {
+            matches!(op, BinaryOperator::StringConcat)
+                || matches!(op, BinaryOperator::Custom(c) if pg_operator_name(c) == "||")
+        }
+        Expr::Substring { .. } | Expr::Trim { .. } | Expr::Overlay { .. } => true,
+        Expr::Function(f) => matches!(
+            last_part_name(&f.name).as_deref(),
+            Some(
+                "repeat"
+                    | "concat"
+                    | "concat_ws"
+                    | "format"
+                    | "replace"
+                    | "translate"
+                    | "lpad"
+                    | "rpad"
+                    | "upper"
+                    | "lower"
+                    | "initcap"
+                    | "reverse"
+                    | "btrim"
+                    | "ltrim"
+                    | "rtrim"
+                    | "substr"
+                    | "substring"
+                    | "left"
+                    | "right"
+                    | "split_part"
+                    | "chr"
+                    | "overlay"
+                    | "regexp_replace"
+                    | "regexp_substr"
+                    | "array_to_string"
+                    | "to_char"
+                    | "text"
+                    | "encode"
+                    | "convert_from"
+                    | "unistr"
+                    | "string_agg"
+                    | "quote_literal"
+                    | "quote_ident"
+                    | "quote_nullable"
+                    | "textcat"
+            )
+        ),
+        _ => false,
+    }
+}
+
+/// What text built by an expression (`('{' || repeat('1e131071,', 6000) || '1}')::numeric[]`)
+/// can hold as numbers once read as a type that holds numbers: one widest numeric for a scalar,
+/// one per three bytes (`1e9` and a separator) for an array, JSON or a range.
+fn numbers_in(dt: &sqlparser::ast::DataType, inner: u64) -> u64 {
+    use sqlparser::ast::{DataType as D, ExactNumberInfo as E};
+    match dt {
+        D::Numeric(E::None) | D::Decimal(E::None) | D::Dec(E::None) => NUMERIC_MAX_TEXT,
+        D::Array(
+            sqlparser::ast::ArrayElemTypeDef::SquareBracket(e, _)
+            | sqlparser::ast::ArrayElemTypeDef::AngleBracket(e)
+            | sqlparser::ast::ArrayElemTypeDef::Parenthesis(e)
+            | sqlparser::ast::ArrayElemTypeDef::ParenthesisNotNull(e)
+            | sqlparser::ast::ArrayElemTypeDef::Qualified(e, _),
+        ) if numbers_in(e, 0) > 0 => (inner / 3 + 1).saturating_mul(NUMERIC_MAX_TEXT),
+        D::JSON | D::JSONB => (inner / 3 + 1).saturating_mul(NUMERIC_MAX_TEXT),
+        D::Custom(n, _) => match last_part_name(n).as_deref() {
+            Some("numrange" | "nummultirange" | "jsonb" | "json") => {
+                (inner / 3 + 1).saturating_mul(NUMERIC_MAX_TEXT)
+            }
+            Some("numeric" | "decimal") => NUMERIC_MAX_TEXT,
+            _ => 0,
+        },
+        _ => 0,
+    }
 }
 
 /// The size of a value cast to a type that pads: `char(n)` to n characters, `bit(n)` to n bits
@@ -7969,6 +8075,35 @@ mod review_0114_tests {
         refused("SELECT ST_Buffer(ST_MakePoint(0,0), 10, 1000000)");
         refused("SELECT ST_Buffer(ST_MakePoint(0,0), 10, upper('quad_segs=8'))");
         refused("SELECT jsonb_pretty(jsonb_build_array(repeat('x', 3000)))");
+    }
+
+    /// An array or record literal unescapes backslashes and quotes, so `{1\e131071}` is a number.
+    #[test]
+    fn an_escaped_exponent_still_counts() {
+        for one in ["1\\e131071", "\\1e131071", "1e\\131071", "\"1e131071\""] {
+            refused(&format!(
+                "SELECT length('{{{}}}'::numeric[]::text)",
+                vec![one; 80].join(",")
+            ));
+        }
+        refused(&format!(
+            "SELECT length(E'{{{}}}'::numeric[]::text)",
+            vec!["1\\\\e131071"; 80].join(",")
+        ));
+        refused(&format!(
+            "SELECT length(U&'{{{}}}'::numeric[]::text)",
+            vec!["1\\0065131071"; 80].join(",")
+        ));
+        allowed("SELECT '{\"a\\\\b\", \"c\"}'::text[], '{\"k\": \"v\\\\n\"}'::jsonb");
+    }
+
+    /// Text built by the planner can hold numbers a literal scan never sees.
+    #[test]
+    fn numbers_in_built_text_count_when_read_as_numbers() {
+        refused("SELECT length(('{' || repeat('1e131071,', 6000) || '1}')::numeric[]::text)");
+        refused("SELECT length(('[' || repeat('1e131071,', 6000) || '1]')::jsonb::text)");
+        allowed("SELECT ('1' || 'e5')::numeric, (2 + 3)::numeric, ('{' || '1,2' || '}')::int[]");
+        allowed("SELECT ('{\"a\":' || 1 || '}')::jsonb");
     }
 
     // END review_0114_tests
