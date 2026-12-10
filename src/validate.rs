@@ -2135,12 +2135,26 @@ fn call_size(name: &ObjectName, args: &[FunctionArg], sub: Option<Sz>) -> Result
     }) {
         return Ok(Sz::Runtime);
     }
-    if AMPLIFIERS.contains(&fname.as_str()) {
+    // The size lists describe PostgreSQL's built-ins, which live in pg_catalog. A name qualified
+    // with any other schema (`public.upper`, `ext.format`) is somebody else's function, and an
+    // extension's function is only recognised unqualified: the schema it was installed in cannot
+    // be known here. Either takes the path of an unknown function.
+    let schema = qualifying_schema(name);
+    let builtin = match schema.as_deref() {
+        None => true,
+        Some("pg_catalog") => !EXTENSION_SIZED.contains(&fname.as_str()),
+        Some(_) => false,
+    };
+    let display = match &schema {
+        Some(sc) => format!("{sc}.{fname}"),
+        None => fname.clone(),
+    };
+    if builtin && AMPLIFIERS.contains(&fname.as_str()) {
         return amplifier_size(&fname, args);
     }
     let mut exprs = arg_exprs(args);
     // `normalize(s, NFKD)`: the form is a keyword the parser reads as a column name
-    if fname == "normalize" && exprs.len() == 2 {
+    if builtin && fname == "normalize" && exprs.len() == 2 {
         if let Expr::Identifier(i) = exprs[1] {
             if ["nfc", "nfd", "nfkc", "nfkd"].contains(&i.value.to_lowercase().as_str()) {
                 exprs.pop();
@@ -2148,7 +2162,7 @@ fn call_size(name: &ObjectName, args: &[FunctionArg], sub: Option<Sz>) -> Result
         }
     }
     // `format('%200000000s', col)` is at least its widths whatever the column holds
-    if fname == "format" {
+    if builtin && fname == "format" {
         if let Some(widths) = format_floor(&exprs)? {
             if widths > crate::db::MAX_RESULT_BYTES as u64 {
                 return Ok(Sz::Bytes(widths));
@@ -2170,17 +2184,24 @@ fn call_size(name: &ObjectName, args: &[FunctionArg], sub: Option<Sz>) -> Result
         })
         .collect();
     // grows with the rows it reads, or reads stored data by key: a run-time size, like a column
-    if GROWING_AGGREGATES.contains(&fname.as_str()) || SAFE_DESPITE_FAMILY.contains(&fname.as_str())
+    if builtin
+        && (GROWING_AGGREGATES.contains(&fname.as_str())
+            || SAFE_DESPITE_FAMILY.contains(&fname.as_str()))
     {
         return Ok(Sz::Runtime);
     }
-    let size = match known_call_size(&fname, &exprs, &sizes)? {
+    let known = if builtin {
+        known_call_size(&fname, &exprs, &sizes)?
+    } else {
+        None
+    };
+    let size = match known {
         Some(s) => s,
         None if operator_allowed(&fname) => sum_of(&sizes).saturating_add(CATALOG_TEXT),
         // refused by the function rules, with the message that says why
         None if qualified_function_rejection(name).is_some() => return Ok(Sz::Runtime),
-        None if is_catalog_namespace(&fname) && is_known_read(&fname) => CATALOG_TEXT,
-        None => return Err(unsized_call_refusal(&fname)),
+        None if builtin && is_catalog_namespace(&fname) && is_known_read(&fname) => CATALOG_TEXT,
+        None => return Err(unsized_call_refusal_named(&display, &fname)),
     };
     Ok(if row_sourced {
         Sz::RowSourced
@@ -2190,13 +2211,106 @@ fn call_size(name: &ObjectName, args: &[FunctionArg], sub: Option<Sz>) -> Result
 }
 
 fn unsized_call_refusal(name: &str) -> String {
+    unsized_call_refusal_named(name, name)
+}
+
+fn unsized_call_refusal_named(display: &str, name: &str) -> String {
     format!(
-        "{name}() is called with constant arguments only, so PostgreSQL may evaluate it while \
+        "{display}() is called with constant arguments only, so PostgreSQL may evaluate it while \
          planning, before any limit here applies — and this server does not know how large its \
          result can be, so it refuses it (fail-closed). Apply it to a column, or accept it with \
          MCP_ALLOW_FUNCTIONS={name}"
     )
 }
+
+/// The schema a function name is qualified with (`public` in `public.upper`, `s` in `db.s.f`),
+/// lower-cased as PostgreSQL folds it (a quoted part keeps its case), or `None` when unqualified.
+fn qualifying_schema(name: &ObjectName) -> Option<String> {
+    let n = name.0.len();
+    if n < 2 {
+        return None;
+    }
+    let part = name.0[n - 2].as_ident()?;
+    Some(if part.quote_style.is_some() {
+        part.value.clone()
+    } else {
+        part.value.to_lowercase()
+    })
+}
+
+/// Functions on the size list that come from extensions (PostGIS, pgvector, pgcrypto,
+/// fuzzystrmatch, pg_trgm, unaccent, uuid-ossp). An extension installs into a schema chosen at
+/// `CREATE EXTENSION` time, so a qualified name cannot be checked against it: these are sized
+/// only when called unqualified, and a qualified call is treated as an unknown function.
+const EXTENSION_SIZED: &[&str] = &[
+    "similarity",
+    "word_similarity",
+    "strict_word_similarity",
+    "show_trgm",
+    "unaccent",
+    "levenshtein",
+    "levenshtein_less_equal",
+    "soundex",
+    "difference",
+    "metaphone",
+    "dmetaphone",
+    "dmetaphone_alt",
+    "digest",
+    "hmac",
+    "crypt",
+    "gen_salt",
+    "gen_random_bytes",
+    "pgp_sym_encrypt",
+    "pgp_sym_decrypt",
+    "pgp_pub_encrypt",
+    "pgp_pub_decrypt",
+    "armor",
+    "dearmor",
+    "encrypt",
+    "decrypt",
+    "encrypt_iv",
+    "decrypt_iv",
+    "l2_distance",
+    "cosine_distance",
+    "inner_product",
+    "l1_distance",
+    "vector_dims",
+    "vector_norm",
+    "uuid_generate_v1",
+    "uuid_generate_v1mc",
+    "uuid_generate_v3",
+    "uuid_generate_v4",
+    "uuid_generate_v5",
+    "uuid_nil",
+    "uuid_ns_dns",
+    "uuid_ns_url",
+    "uuid_ns_oid",
+    "uuid_ns_x500",
+    "st_makepoint",
+    "st_point",
+    "st_x",
+    "st_y",
+    "st_srid",
+    "st_distance",
+    "st_dwithin",
+    "st_intersects",
+    "st_contains",
+    "st_within",
+    "st_area",
+    "st_length",
+    "st_npoints",
+    "st_makeenvelope",
+    "st_setsrid",
+    "st_transform",
+    "st_astext",
+    "st_asewkt",
+    "st_asgeojson",
+    "st_asbinary",
+    "st_geomfromtext",
+    "st_geogfromtext",
+    "st_geomfromewkt",
+    "st_geomfromgeojson",
+];
 
 /// The built-in functions this server knows a result-size bound for, as a function of the sizes
 /// of their arguments (`b`, in bytes). `None` means: not on the list.
@@ -5650,6 +5764,53 @@ mod folded_constant_tests {
                 "{sql} -> {e}"
             );
         }
+    }
+
+    /// The size list is PostgreSQL's built-ins, which live in pg_catalog. Any other schema is
+    /// somebody else's function of the same name, and an extension's schema cannot be known here.
+    #[test]
+    fn a_qualified_name_is_not_the_builtin() {
+        for (sql, shown) in [
+            ("SELECT public.upper('x')", "public.upper()"),
+            ("SELECT \"public\".\"md5\"('x')", "public.md5()"),
+            ("SELECT ext.format('%s', 'x')", "ext.format()"),
+            ("SELECT public.repeat('x', 3)", "public.repeat()"),
+            ("SELECT mydb.public.lower('x')", "public.lower()"),
+            (
+                "SELECT * FROM public.generate_series(1, 3)",
+                "public.generate_series()",
+            ),
+            // extensions: unqualified only, whatever the schema
+            ("SELECT public.st_makepoint(1, 2)", "public.st_makepoint()"),
+            (
+                "SELECT extensions.digest('x', 'sha256')",
+                "extensions.digest()",
+            ),
+            (
+                "SELECT pg_catalog.levenshtein('a', 'b')",
+                "pg_catalog.levenshtein()",
+            ),
+        ] {
+            let e = v(sql).expect_err(sql);
+            assert!(
+                e.contains(shown) && e.contains("fail-closed"),
+                "{sql} -> {e}"
+            );
+        }
+        for sql in [
+            "SELECT pg_catalog.upper('x'), \"pg_catalog\".md5('x')",
+            "SELECT pg_catalog.format('%s', 'x'), pg_catalog.repeat('-', 3)",
+            "SELECT * FROM pg_catalog.generate_series(1, 3)",
+            "SELECT st_makepoint(1, 2), digest('x', 'sha256'), levenshtein('a', 'b')",
+            // over a column a qualified call is not folded, whatever it is
+            "SELECT public.upper(name), public.st_makepoint(x, y) FROM t",
+        ] {
+            v(sql).unwrap_or_else(|e| panic!("{sql} should pass, got: {e}"));
+        }
+        // pg_catalog-qualified is the built-in, sized as before
+        assert!(v("SELECT pg_catalog.repeat('x', 200000000)")
+            .unwrap_err()
+            .contains("folds to"));
     }
 
     /// The look-alikes over columns stay allowed: a call that reads a column is not folded, and
