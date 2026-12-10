@@ -270,10 +270,12 @@ fn render(
         s.push_str("\\set ON_ERROR_STOP on\n");
     }
     s.push_str("\n-- 1. A role that inherits nothing, bypasses nothing, creates nothing.\n");
+    // 17: the pool's 16 plus the posture re-check's own connection, which must not be the one
+    // refused when the pool is full.
     s.push_str(&format!(
         "CREATE ROLE {role} LOGIN PASSWORD :'pw'\n  \
          NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS NOREPLICATION\n  \
-         CONNECTION LIMIT 16;\n"
+         CONNECTION LIMIT 17;\n"
     ));
 
     s.push_str("\n-- 2. Limits the database enforces even if the client never sets them.\n");

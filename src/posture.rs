@@ -32,9 +32,51 @@ pub(crate) struct RoleFacts {
     pub(crate) scanned: u64,
     pub(crate) sampled: bool,
     pub(crate) writable_examples: Vec<String>,
+    /// Every writable relation found (oid, name), so a re-check can tell a NEW write privilege
+    /// from one that was there at start-up.
+    pub(crate) writable_set: Vec<(u64, String)>,
 }
 
 impl RoleFacts {
+    /// The facts as findings with stable keys, so two evaluations can be compared: the re-check
+    /// refuses on any key that was not in the baseline.
+    pub(crate) fn findings(&self) -> std::collections::BTreeMap<String, String> {
+        let mut m = std::collections::BTreeMap::new();
+        for (on, key, text) in [
+            (self.superuser, "attr:superuser", "is a superuser"),
+            (self.bypass_rls, "attr:bypassrls", "has BYPASSRLS"),
+            (self.create_db, "attr:createdb", "may create databases"),
+            (self.create_role, "attr:createrole", "may create roles"),
+            (self.replication, "attr:replication", "has REPLICATION"),
+        ] {
+            if on {
+                m.insert(key.to_string(), text.to_string());
+            }
+        }
+        for r in &self.dangerous_roles {
+            m.insert(format!("member:{r}"), format!("is a member of {r}"));
+        }
+        if self.sampled {
+            m.insert(
+                "sampled".into(),
+                "can no longer be checked in full (more relations than the scan covers)".into(),
+            );
+        }
+        // A superuser or a member of pg_write_all_data writes everything already; a table created
+        // later is not a new privilege for it.
+        let writes_all = self.superuser
+            || self
+                .dangerous_roles
+                .iter()
+                .any(|r| r == "pg_write_all_data");
+        if !writes_all {
+            for (oid, name) in &self.writable_set {
+                m.insert(format!("write:{oid}"), format!("{WRITE_FINDING}{name}"));
+            }
+        }
+        m
+    }
+
     /// Everything that makes this role more than a reader. Any one of these is enough to refuse a
     /// network listener: they differ in how the damage happens, not in whether it can.
     pub(crate) fn excessive(&self) -> Vec<String> {
@@ -150,13 +192,21 @@ fn writable_sql() -> String {
          SELECT count(*) AS scanned, \
                 count(*) FILTER (WHERE can_write) AS writable, \
                 to_json((array_agg(nspname || '.' || relname) FILTER (WHERE can_write))[1:3]) \
-                    AS examples \
+                    AS examples, \
+                to_json(array_agg(json_build_array(oid::bigint, nspname || '.' || relname)) \
+                    FILTER (WHERE can_write)) AS writable_set \
          FROM w",
         limit = WRITE_SCAN_BOUND + 1
     )
 }
 
 pub(crate) fn evaluate(db: Option<&str>) -> Result<RoleFacts, String> {
+    evaluate_with(&mut |sql| query_catalog(sql, &[], db))
+}
+
+/// [`evaluate`] through any way of running a catalog query: the shared pool, or the re-check's own
+/// connection.
+fn evaluate_with(run: &mut dyn FnMut(&str) -> Result<Value, String>) -> Result<RoleFacts, String> {
     // `pg_roles`, deliberately, not `pg_authid`: `pg_authid` needs superuser, so basing the check on
     // it would return "cannot tell" for exactly the least-privileged roles we most want to confirm.
     const ROLE: &str = "SELECT current_user AS usr, rolsuper, rolbypassrls, rolcreatedb, \
@@ -195,7 +245,7 @@ pub(crate) fn evaluate(db: Option<&str>) -> Result<RoleFacts, String> {
             .unwrap_or_default()
     };
 
-    let role = rows(query_catalog(ROLE, &[], db)?);
+    let role = rows(run(ROLE)?);
     let r = role
         .first()
         .ok_or_else(|| "the database did not describe the connected role".to_string())?;
@@ -213,12 +263,12 @@ pub(crate) fn evaluate(db: Option<&str>) -> Result<RoleFacts, String> {
         ..Default::default()
     };
 
-    facts.dangerous_roles = rows(query_catalog(MEMBERSHIPS, &[], db)?)
+    facts.dangerous_roles = rows(run(MEMBERSHIPS)?)
         .iter()
         .filter_map(|r| r.get("rolname").and_then(|v| v.as_str()).map(String::from))
         .collect();
 
-    if let Some(w) = rows(query_catalog(&writable_sql, &[], db)?).first() {
+    if let Some(w) = rows(run(&writable_sql)?).first() {
         facts.sampled = is_sampled(as_u64(w, "scanned"));
         // The query reads one past the bound to tell "exactly the bound" from "more"; the extra
         // relation is not reported as examined.
@@ -230,6 +280,15 @@ pub(crate) fn evaluate(db: Option<&str>) -> Result<RoleFacts, String> {
             .map(|a| {
                 a.iter()
                     .filter_map(|x| x.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default();
+        facts.writable_set = w
+            .get("writable_set")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|p| Some((p.get(0)?.as_u64()?, p.get(1)?.as_str()?.to_string())))
                     .collect()
             })
             .unwrap_or_default();
@@ -403,25 +462,83 @@ pub(crate) fn enforce_start_policy(transport: &str, addr: &str) {
 // unnoticed until the next restart (B4, 2026-12-09): the validator still refused every write, so no
 // data changed, but the guarantee the gate exists for — a role no bug of ours can turn into a
 // writer — was gone without a word. The re-check asks the same question every
-// `MCP_POSTURE_RECHECK_SECS` (default 60, `0` = off) and, if a role that was a reader at start-up
-// no longer is, refuses data requests and fails `/ready` until it is a reader again.
+// `MCP_POSTURE_RECHECK_SECS` (default 60, `0` = off).
 //
-// A role that was already more than a reader at start-up (stdio or loopback, where that is
-// allowed, or `MCP_ALLOW_EXCESSIVE_ROLE`) is the operator's accepted baseline: the re-check does
-// not start refusing what the operator chose to run.
+// The baseline is what the role could do when serving began: the start-up gate's facts on a
+// network listener, otherwise the first check, which a data request waits for. Any finding that
+// was not in the baseline — a new write privilege, SUPERUSER, CREATEROLE, BYPASSRLS, a new
+// membership — refuses data requests and fails `/ready` until it is gone again. A role that was
+// already more than a reader at start-up (allowed over stdio and loopback) is therefore still
+// watched: it may not become MORE than it was.
+//
+// It fails closed. The first version skipped a check that failed, so a role that could no longer
+// read `pg_roles`, or a pool too busy to lend a connection, was simply never re-checked (0.1.14
+// review). The check now runs on its own connection, and after three failures in a row — or no
+// successful check for two intervals plus the request budget, which is what a database that hangs
+// looks like — data requests are refused until a check succeeds. `MCP_ALLOW_EXCESSIVE_ROLE` keeps
+// all of this report-only.
 
-/// Set while a role that was a reader at start-up has gained more.
-static DRIFT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering as AO};
 
-/// What a data request is told while [`DRIFT`] is set.
-pub(crate) const DRIFT_REFUSAL: &str = "the database role was a reader when this server started and \
-     has since gained more (a GRANT after start-up, found by the periodic re-check), so queries are \
-     refused until it is a reader again. The server log names what changed; revoke it, or recreate \
-     the role with --print-setup-sql.";
+/// 0: serve. 1: the role gained a finding. 2: the re-check cannot confirm the role.
+static BLOCK: AtomicU8 = AtomicU8::new(0);
+const BLOCK_GAINED: u8 = 1;
+const BLOCK_UNVERIFIED: u8 = 2;
+/// The re-check is running at all.
+static RECHECK_ON: AtomicBool = AtomicBool::new(false);
+/// Every watched database has a baseline.
+static BASELINE_READY: AtomicBool = AtomicBool::new(false);
+/// `MCP_ALLOW_EXCESSIVE_ROLE`: report, never refuse.
+static REPORT_ONLY: AtomicBool = AtomicBool::new(false);
+/// Milliseconds since start of the last successful check; and how stale it may get.
+static LAST_OK_MS: AtomicU64 = AtomicU64::new(0);
+static STALE_AFTER_MS: AtomicU64 = AtomicU64::new(0);
+static FAILS: AtomicU64 = AtomicU64::new(0);
+/// Consecutive failed checks after which data requests are refused.
+const MAX_FAILS: u64 = 3;
 
-/// Whether the re-check has found a role that gained privileges since start-up.
+static T0: Lazy<std::time::Instant> = Lazy::new(std::time::Instant::now);
+fn now_ms() -> u64 {
+    T0.elapsed().as_millis() as u64
+}
+
+/// What a data request is told when the role gained something since start-up.
+pub(crate) const DRIFT_REFUSAL: &str = "the database role has gained privileges since this server \
+     started (a GRANT or ALTER ROLE after start-up, found by the periodic re-check), so queries are \
+     refused until they are revoked. The server log names what changed; revoke it, or recreate the \
+     role with --print-setup-sql.";
+
+/// What a data request is told when the re-check cannot confirm the role.
+pub(crate) const UNVERIFIED_REFUSAL: &str =
+    "the periodic re-check of what the database role may do \
+     keeps failing (or has not finished in time), so queries are refused until it succeeds — a \
+     check that cannot run is not evidence that nothing changed. The server log has the error.";
+
+/// Why the re-check refuses data requests right now, if it does.
+pub(crate) fn recheck_block() -> Option<&'static str> {
+    if !RECHECK_ON.load(AO::SeqCst) || REPORT_ONLY.load(AO::SeqCst) {
+        return None;
+    }
+    match BLOCK.load(AO::SeqCst) {
+        BLOCK_GAINED => return Some(DRIFT_REFUSAL),
+        BLOCK_UNVERIFIED => return Some(UNVERIFIED_REFUSAL),
+        _ => {}
+    }
+    // A check that hangs never reports a failure; its absence of success is the signal.
+    let stale = STALE_AFTER_MS.load(AO::SeqCst);
+    if BASELINE_READY.load(AO::SeqCst)
+        && stale > 0
+        && now_ms().saturating_sub(LAST_OK_MS.load(AO::SeqCst)) > stale
+    {
+        return Some(UNVERIFIED_REFUSAL);
+    }
+    None
+}
+
+/// Whether the re-check is refusing data requests (for `/ready`).
 pub(crate) fn drifted() -> bool {
-    DRIFT.load(std::sync::atomic::Ordering::SeqCst)
+    recheck_block().is_some()
 }
 
 /// `MCP_POSTURE_RECHECK_SECS`: seconds between re-checks, `None` when switched off with `0`.
@@ -439,108 +556,272 @@ fn recheck_interval_from(v: Option<&str>) -> Option<std::time::Duration> {
     (secs > 0).then(|| std::time::Duration::from_secs(secs))
 }
 
-/// Starts the re-check thread, unless it is switched off or there is nothing it could change.
-pub(crate) fn spawn_recheck() {
-    let Some(every) = recheck_interval() else {
-        return;
-    };
-    let _ = std::thread::Builder::new()
-        .name("posture-recheck".into())
-        .spawn(move || recheck_loop(every));
-}
-
-/// One database's state between re-checks.
-#[derive(Default)]
+/// One database under watch.
 struct Watched {
-    /// `Some(true)` once a reader was seen first; `Some(false)` when the first look found more.
-    baseline_reader: Option<bool>,
-    /// What it gained since, while it has.
-    gained: Option<String>,
+    db: Option<String>,
+    /// Findings when serving began.
+    baseline: Option<BTreeMap<String, String>>,
+    /// Findings since then that were not in the baseline.
+    gained: Vec<String>,
+    /// The re-check's own connection; reopened after it breaks.
+    client: Option<postgres::Client>,
 }
 
-impl Watched {
-    /// Folds in one successful evaluation and returns whether this database has drifted.
-    fn observe(&mut self, user: &str, problems: &[String]) -> bool {
-        match self.baseline_reader {
-            None => self.baseline_reader = Some(problems.is_empty()),
-            Some(true) => {
-                self.gained = (!problems.is_empty())
-                    .then(|| format!("the role {} {}", user, problems.join("; ")));
-            }
-            Some(false) => {}
-        }
-        self.gained.is_some()
-    }
-}
-
-fn recheck_loop(every: std::time::Duration) {
+static STATE: Lazy<std::sync::Mutex<Vec<Watched>>> = Lazy::new(|| {
     let names = crate::configured_databases();
     let dbs: Vec<Option<String>> = if names.len() <= 1 {
         vec![None]
     } else {
         names.into_iter().map(Some).collect()
     };
-    let mut state: Vec<Watched> = dbs.iter().map(|_| Watched::default()).collect();
-    let mut first = true;
-    loop {
-        if !first {
-            std::thread::sleep(every);
+    std::sync::Mutex::new(
+        dbs.into_iter()
+            .map(|db| Watched {
+                db,
+                baseline: None,
+                gained: Vec::new(),
+                client: None,
+            })
+            .collect(),
+    )
+});
+
+/// Starts the re-check thread, unless it is switched off.
+pub(crate) fn spawn_recheck() {
+    let Some(every) = recheck_interval() else {
+        return;
+    };
+    REPORT_ONLY.store(hatch("MCP_ALLOW_EXCESSIVE_ROLE"), AO::SeqCst);
+    let stale = every * 2 + crate::pipeline::request_budget();
+    STALE_AFTER_MS.store(stale.as_millis() as u64, AO::SeqCst);
+    LAST_OK_MS.store(now_ms(), AO::SeqCst);
+    RECHECK_ON.store(true, AO::SeqCst);
+    let _ = std::thread::Builder::new()
+        .name("posture-recheck".into())
+        .spawn(move || loop {
+            let ok = check_now().is_ok();
+            // After a failure, try again soon: three failures in a row is the refusal threshold,
+            // and it should not take three whole intervals to reach it.
+            std::thread::sleep(if ok {
+                every
+            } else {
+                every.min(std::time::Duration::from_secs(5))
+            });
+        });
+}
+
+/// For a data request: a request may not be served before the baseline it will be compared with
+/// exists, or a GRANT made before the first check would become the baseline. Returns a refusal
+/// when the baseline cannot be established for a reason other than the database being unreachable
+/// (then the request fails on its own, with the real error).
+pub(crate) fn ensure_baseline() -> Option<&'static str> {
+    if !RECHECK_ON.load(AO::SeqCst) || BASELINE_READY.load(AO::SeqCst) {
+        return None;
+    }
+    // While the database is unreachable every request would pay for a connection attempt here and
+    // then again for its own; one attempt per few seconds is enough to notice it is back.
+    static UNREACHABLE_AT_MS: AtomicU64 = AtomicU64::new(0);
+    let last = UNREACHABLE_AT_MS.load(AO::SeqCst);
+    if last != 0 && now_ms().saturating_sub(last) < 5_000 {
+        return None;
+    }
+    match check_now() {
+        _ if BASELINE_READY.load(AO::SeqCst) => None,
+        Err(e) if e.starts_with(crate::UNREACHABLE_PREFIX) => {
+            UNREACHABLE_AT_MS.store(now_ms().max(1), AO::SeqCst);
+            None
         }
-        first = false;
-        for (db, w) in dbs.iter().zip(state.iter_mut()) {
-            // A database that does not answer keeps its last verdict: being unreachable is not
-            // evidence either way, and queries fail on their own while it lasts.
-            let Ok(facts) = evaluate(db.as_deref()) else {
-                continue;
-            };
-            let problems = facts.excessive();
-            let fresh = w.baseline_reader.is_none();
-            w.observe(&facts.user, &problems);
-            if fresh && !problems.is_empty() {
-                eprintln!(
-                    "Posture re-check: the role {} is already more than a reader at start-up, so \
-                     the re-check will not refuse queries because of it.",
-                    facts.user
-                );
+        _ if REPORT_ONLY.load(AO::SeqCst) => None,
+        _ => Some(UNVERIFIED_REFUSAL),
+    }
+}
+
+/// One check of every watched database, and the bookkeeping that follows it.
+fn check_now() -> Result<(), String> {
+    let mut state = STATE.lock().unwrap_or_else(|p| p.into_inner());
+    let mut first_err: Option<String> = None;
+    for w in state.iter_mut() {
+        match check_one(w) {
+            Ok(()) => {}
+            Err(e) => {
+                first_err.get_or_insert(e);
             }
         }
-        let gained: Vec<String> = state.iter().filter_map(|w| w.gained.clone()).collect();
-        set_drift(&gained);
     }
+    let ready = state.iter().all(|w| w.baseline.is_some());
+    BASELINE_READY.store(ready, AO::SeqCst);
+    let gained: Vec<String> = state.iter().flat_map(|w| w.gained.clone()).collect();
+    drop(state);
+    match first_err {
+        None => {
+            if FAILS.swap(0, AO::SeqCst) >= MAX_FAILS {
+                eprintln!("Posture re-check: succeeded again.");
+                crate::audit_extra("server", "posture_verified", None, serde_json::Map::new());
+            }
+            LAST_OK_MS.store(now_ms(), AO::SeqCst);
+            set_block(if gained.is_empty() { 0 } else { BLOCK_GAINED }, &gained);
+            Ok(())
+        }
+        Some(e) => {
+            crate::METRICS
+                .posture_check_failed
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // A database never reached since start-up has nothing to protect yet — every query
+            // fails on its own — and a host inspecting the server with no database configured
+            // must still get its answers. Once a baseline exists, every failure counts.
+            if e.starts_with(crate::UNREACHABLE_PREFIX) && !ready {
+                return Err(e);
+            }
+            let n = FAILS.fetch_add(1, AO::SeqCst) + 1;
+            if n == 1 || n == MAX_FAILS {
+                eprintln!("Posture re-check failed ({} in a row): {}", n, e);
+            }
+            if n == MAX_FAILS {
+                let mut extra = serde_json::Map::new();
+                extra.insert(
+                    "error".into(),
+                    json!(e.chars().take(200).collect::<String>()),
+                );
+                crate::audit_extra("server", "posture_unverified", None, extra);
+            }
+            if n >= MAX_FAILS && BLOCK.load(AO::SeqCst) != BLOCK_GAINED {
+                set_block(BLOCK_UNVERIFIED, &[]);
+            }
+            Err(e)
+        }
+    }
+}
+
+fn check_one(w: &mut Watched) -> Result<(), String> {
+    if w.client.is_none() {
+        w.client = Some(crate::connect_dedicated(w.db.as_deref())?);
+    }
+    let client = w.client.as_mut().expect("just connected");
+    let res = crate::reset_session(client)
+        .and_then(|_| evaluate_with(&mut |sql| crate::query_catalog_on(client, sql, &[])));
+    let facts = match res {
+        Ok(f) => f,
+        Err(e) => {
+            let lost = client.is_closed();
+            if lost {
+                w.client = None;
+                return Err(format!("{}: {}", crate::UNREACHABLE_PREFIX, e));
+            }
+            return Err(e);
+        }
+    };
+    let now = facts.findings();
+    if w.baseline.is_none() {
+        // On a network listener the gate already looked: that is the state serving began in.
+        let gate = FACTS.read().ok().and_then(|f| f.clone());
+        let base = match (&w.db, gate) {
+            (None, Some(g)) => g.findings(),
+            _ => now.clone(),
+        };
+        if !base.is_empty() {
+            eprintln!(
+                "Posture re-check: baseline for the role {} already includes: {}. Anything beyond \
+                 it is refused.",
+                facts.user,
+                summarise(&base.values().cloned().collect::<Vec<_>>())
+            );
+        }
+        w.baseline = Some(base);
+    }
+    let base = w.baseline.as_ref().expect("set above");
+    w.gained = new_findings(base, &now)
+        .into_iter()
+        .map(|g| format!("the role {} {}", facts.user, g))
+        .collect();
+    Ok(())
+}
+
+/// Findings in `now` that are not in `base`, described; many new writable relations become one line.
+fn new_findings(base: &BTreeMap<String, String>, now: &BTreeMap<String, String>) -> Vec<String> {
+    let fresh: Vec<String> = now
+        .iter()
+        .filter(|(k, _)| !base.contains_key(*k))
+        .map(|(_, v)| v.clone())
+        .collect();
+    let (writes, other): (Vec<String>, Vec<String>) = fresh
+        .into_iter()
+        .partition(|v| v.starts_with(WRITE_FINDING));
+    let mut out = other;
+    if !writes.is_empty() {
+        let names: Vec<&str> = writes
+            .iter()
+            .take(3)
+            .map(|w| w.trim_start_matches(WRITE_FINDING))
+            .collect();
+        out.push(format!(
+            "can now write to {} more relation(s), e.g. {}",
+            writes.len(),
+            names.join(", ")
+        ));
+    }
+    out
+}
+
+fn summarise(v: &[String]) -> String {
+    let (writes, other): (Vec<&String>, Vec<&String>) =
+        v.iter().partition(|x| x.starts_with(WRITE_FINDING));
+    let mut parts: Vec<String> = other.into_iter().cloned().collect();
+    if !writes.is_empty() {
+        parts.push(format!("write access to {} relation(s)", writes.len()));
+    }
+    parts.join("; ")
 }
 
 /// Records a transition, once: on stderr and in the audit chain.
-fn set_drift(gained: &[String]) {
-    static SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    let now = !gained.is_empty();
-    // The override that lets a writable role serve a network covers a role that BECOMES writable
-    // too: the change is still reported and recorded, but nothing is refused.
-    let accepted = hatch("MCP_ALLOW_EXCESSIVE_ROLE");
-    DRIFT.store(now && !accepted, std::sync::atomic::Ordering::SeqCst);
-    let was = SEEN.swap(now, std::sync::atomic::Ordering::SeqCst);
-    if now && !was {
-        eprintln!(
-            "POSTURE CHANGED — {}. {}",
-            gained.join("; "),
-            if accepted {
-                "MCP_ALLOW_EXCESSIVE_ROLE=i-accept-the-risk is set, so serving continues."
-            } else {
-                "Data requests are refused and /ready answers 503 until the role is a reader again."
-            }
-        );
-        let mut extra = serde_json::Map::new();
-        extra.insert("gained".into(), json!(gained));
-        crate::audit_extra("server", "posture_changed", None, extra);
-    } else if was && !now {
-        eprintln!("Posture re-check: the role is a reader again; serving resumes.");
-        crate::audit_extra("server", "posture_restored", None, serde_json::Map::new());
+fn set_block(to: u8, gained: &[String]) {
+    let was = BLOCK.swap(to, AO::SeqCst);
+    if was == to {
+        return;
+    }
+    let report_only = REPORT_ONLY.load(AO::SeqCst);
+    match to {
+        BLOCK_GAINED => {
+            eprintln!(
+                "POSTURE CHANGED — {}. {}",
+                gained.join("; "),
+                if report_only {
+                    "MCP_ALLOW_EXCESSIVE_ROLE=i-accept-the-risk is set, so serving continues."
+                } else {
+                    "Data requests are refused and /ready answers 503 until it is revoked."
+                }
+            );
+            let mut extra = serde_json::Map::new();
+            extra.insert("gained".into(), json!(gained));
+            crate::audit_extra("server", "posture_changed", None, extra);
+        }
+        BLOCK_UNVERIFIED => {
+            eprintln!(
+                "POSTURE UNVERIFIED — the re-check failed {} times in a row. {}",
+                MAX_FAILS,
+                if report_only {
+                    "MCP_ALLOW_EXCESSIVE_ROLE=i-accept-the-risk is set, so serving continues."
+                } else {
+                    "Data requests are refused and /ready answers 503 until a check succeeds."
+                }
+            );
+        }
+        _ if was == BLOCK_GAINED => {
+            eprintln!(
+                "Posture re-check: the role is back to its start-up privileges; serving resumes."
+            );
+            crate::audit_extra("server", "posture_restored", None, serde_json::Map::new());
+        }
+        _ => {}
     }
 }
 
+/// Prefix of the finding for one writable relation; the rest is its name.
+const WRITE_FINDING: &str = "can write to ";
+
 /// `Err` while the start-up check has not completed on an exposed listener.
 pub(crate) fn serving_blocked() -> Option<&'static str> {
-    if drifted() {
-        Some(DRIFT_REFUSAL)
+    if let Some(m) = recheck_block() {
+        Some(m)
     } else if *PENDING.read().unwrap() {
         Some("the server has not yet been able to check what the database role is allowed to do, and does not serve queries until it has")
     } else if crate::startup::redaction_unverified() {
@@ -1047,26 +1328,71 @@ mod tests {
         );
     }
 
-    /// B4: `GRANT INSERT` after start-up went unnoticed until a restart. A reader that gains a write
-    /// privilege is flagged, and cleared again when the grant is revoked; a role that was already
-    /// more than a reader at start-up (allowed over stdio and loopback) is the accepted baseline.
-    #[test]
-    fn a_reader_that_gains_a_privilege_is_flagged_and_cleared() {
-        let grant =
-            vec!["can write to 1 of the 9 tables examined (for example public.staff)".into()];
-        let mut w = Watched::default();
-        assert!(!w.observe("mcp_ro", &[]), "first look is the baseline");
-        assert!(!w.observe("mcp_ro", &[]));
-        assert!(
-            w.observe("mcp_ro", &grant),
-            "a GRANT after start-up must be flagged"
-        );
-        assert!(w.gained.as_deref().unwrap().contains("public.staff"));
-        assert!(!w.observe("mcp_ro", &[]), "a REVOKE must clear it");
+    fn facts(f: impl FnOnce(&mut RoleFacts)) -> RoleFacts {
+        let mut r = RoleFacts {
+            user: "ro".into(),
+            ..Default::default()
+        };
+        f(&mut r);
+        r
+    }
 
-        let mut dev = Watched::default();
-        assert!(!dev.observe("postgres", &["is a superuser".into()]));
-        assert!(!dev.observe("postgres", &["is a superuser".into()]));
+    /// B4: `GRANT INSERT` after start-up went unnoticed until a restart. Any finding that was not
+    /// in the baseline is new; a REVOKE removes it again.
+    #[test]
+    fn a_reader_that_gains_a_write_privilege_has_a_new_finding() {
+        let base = facts(|_| {}).findings();
+        let granted = facts(|r| r.writable_set = vec![(16401, "public.staff".into())]).findings();
+        let new = new_findings(&base, &granted);
+        assert_eq!(new.len(), 1, "{new:?}");
+        assert!(new[0].contains("public.staff"), "{new:?}");
+        assert!(
+            new_findings(&base, &base).is_empty(),
+            "a REVOKE must clear it"
+        );
+    }
+
+    /// 0.1.14 review: a role already more than a reader at start-up (stdio, loopback) was never
+    /// refused again, even after `ALTER ROLE .. SUPERUSER`. It may not become MORE than it was.
+    #[test]
+    fn a_role_that_was_already_excessive_is_still_refused_when_it_gains_more() {
+        let base = facts(|r| r.dangerous_roles = vec!["pg_read_all_data".into()]).findings();
+        let same = facts(|r| r.dangerous_roles = vec!["pg_read_all_data".into()]).findings();
+        assert!(new_findings(&base, &same).is_empty());
+        for gained in [
+            facts(|r| {
+                r.dangerous_roles = vec!["pg_read_all_data".into()];
+                r.superuser = true;
+            }),
+            facts(|r| {
+                r.dangerous_roles = vec!["pg_read_all_data".into()];
+                r.create_role = true;
+            }),
+            facts(|r| {
+                r.dangerous_roles = vec!["pg_read_all_data".into(), "pg_write_all_data".into()];
+            }),
+        ] {
+            assert!(
+                !new_findings(&base, &gained.findings()).is_empty(),
+                "{gained:?}"
+            );
+        }
+    }
+
+    /// A superuser writes everything already; a table created later is not a new privilege.
+    #[test]
+    fn a_new_table_is_not_a_new_privilege_for_a_role_that_writes_everything() {
+        let base = facts(|r| {
+            r.superuser = true;
+            r.writable_set = vec![(1, "public.a".into())];
+        })
+        .findings();
+        let later = facts(|r| {
+            r.superuser = true;
+            r.writable_set = vec![(1, "public.a".into()), (2, "public.b".into())];
+        })
+        .findings();
+        assert!(new_findings(&base, &later).is_empty());
     }
 
     /// Exactly the bound is a complete scan; only more than it is a sample. B5: a clean role on a

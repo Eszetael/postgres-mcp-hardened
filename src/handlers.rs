@@ -64,6 +64,13 @@ pub(crate) fn handle_request(req: &Value) -> Value {
         return audit_refusal();
     }
     let failures_before = audit_log::thread_audit_failures();
+    // Not before the posture re-check has a baseline to compare with (see `posture`). Here, on the
+    // worker thread, because establishing it queries the database synchronously.
+    if reaches_data {
+        if let Some(why) = posture::ensure_baseline() {
+            return json!({ "error": { "code": -32000, "message": why } });
+        }
+    }
 
     let resp = match method {
         "initialize" => handle_initialize(&params),

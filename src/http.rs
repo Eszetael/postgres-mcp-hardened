@@ -15,6 +15,7 @@ pub(crate) struct Metrics {
     pub(crate) denied_rate: AtomicU64,
     pub(crate) denied_origin: AtomicU64,
     pub(crate) audit_write_failed: AtomicU64,
+    pub(crate) posture_check_failed: AtomicU64,
     pub(crate) errors: AtomicU64,
 }
 
@@ -69,6 +70,10 @@ pub(crate) fn render_metrics() -> String {
         METRICS.audit_write_failed.load(Ordering::Relaxed)
     );
     push_metric!("mcp_errors_total", METRICS.errors.load(Ordering::Relaxed));
+    push_metric!(
+        "mcp_posture_check_failed_total",
+        METRICS.posture_check_failed.load(Ordering::Relaxed)
+    );
     // A gauge, not a counter: alert on it being 0 rather than on a rate.
     buf.push_str(
         "# HELP mcp_audit_log_writable 1 when the last audit write succeeded (or no log is configured)\n\
@@ -261,7 +266,7 @@ pub(crate) async fn ready_handler() -> impl axum::response::IntoResponse {
     if crate::posture::drifted() {
         return (
             axum::http::StatusCode::SERVICE_UNAVAILABLE,
-            "role gained privileges since start-up",
+            "posture re-check refuses: the role gained privileges, or cannot be checked",
         );
     }
     // Not ready while a fail-closed audit log cannot be written: every data request would be refused,

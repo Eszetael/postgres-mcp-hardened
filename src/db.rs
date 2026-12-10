@@ -1079,6 +1079,33 @@ pub(crate) fn query_catalog(
     let pool = pool_for(db)?;
     let mut client = pool.get().map_err(|_| pool_error_detail(db))?;
     reset_session(&mut client)?;
+    query_catalog_on(&mut client, sql, params)
+}
+
+/// A connection of its own, outside the pool, for a check that must not wait behind the queries it
+/// is checking: the posture re-check ran on the shared pool, so a saturated pool made it fail, and
+/// a failed re-check was skipped (0.1.14 review, item 6).
+/// Every error is prefixed with [`UNREACHABLE_PREFIX`]: none of them says anything about the role.
+pub(crate) fn connect_dedicated(db: Option<&str>) -> Result<postgres::Client, String> {
+    let url = url_for(db).ok_or_else(|| format!("{UNREACHABLE_PREFIX}: no connection string"))?;
+    let mut cfg = normalize_sslmode(&url)
+        .parse::<postgres::Config>()
+        .map_err(|_| format!("{UNREACHABLE_PREFIX}: invalid connection string"))?;
+    if cfg.get_connect_timeout().is_none() {
+        cfg.connect_timeout(std::time::Duration::from_secs(10));
+    }
+    cfg.application_name("postgres-mcp-hardened posture re-check");
+    let tls = build_tls().map_err(|e| format!("{UNREACHABLE_PREFIX}: {e}"))?;
+    cfg.connect(tls)
+        .map_err(|e| format!("{UNREACHABLE_PREFIX}: {e}"))
+}
+
+/// [`query_catalog`] on a connection the caller holds.
+pub(crate) fn query_catalog_on(
+    client: &mut postgres::Client,
+    sql: &str,
+    params: &[&(dyn ToSql + Sync)],
+) -> Result<Value, String> {
     client
         .batch_execute(&format!(
             "SET statement_timeout='{}'; SET default_transaction_read_only=on;{}",
