@@ -378,10 +378,20 @@ pub(crate) fn serving_blocked() -> Option<&'static str> {
 /// checks run (an stdio client always does) still gets through `initialize`. The list is of what
 /// may pass, so a method added later waits by default.
 pub(crate) fn serving_blocked_for(method: Option<&str>) -> Option<&'static str> {
+    if method_reaches_data(method) {
+        serving_blocked()
+    } else {
+        None
+    }
+}
+
+/// Whether a method can return anything read from the database. The handshake and the calls that
+/// describe the server cannot; everything else, including methods added later, is assumed to.
+pub(crate) fn method_reaches_data(method: Option<&str>) -> bool {
     match method {
-        Some("initialize" | "ping" | "tools/list" | "prompts/list" | "server/discover") => None,
-        Some(m) if m.starts_with("notifications/") => None,
-        _ => serving_blocked(),
+        Some("initialize" | "ping" | "tools/list" | "prompts/list" | "server/discover") => false,
+        Some(m) if m.starts_with("notifications/") => false,
+        _ => true,
     }
 }
 
@@ -528,6 +538,16 @@ pub(crate) fn report(db: Option<&str>) -> Value {
                    recompute it and the result still verifies"
                 .into(),
             fix: Some("set MCP_AUDIT_HMAC_KEY_FILE, with the key held off this host".into()),
+        });
+    }
+    if env_set("MCP_AUDIT_LOG") && crate::audit_log::audit_fail_open() {
+        findings.push(Finding {
+            id: "audit.fail_open",
+            severity: Severity::Note,
+            fact: "MCP_AUDIT_FAIL_OPEN=1: when the audit log cannot be written, results are still \
+                   returned and their records exist only on stderr"
+                .into(),
+            fix: Some("unset MCP_AUDIT_FAIL_OPEN to refuse requests instead".into()),
         });
     }
     if validate::redaction_configured() {

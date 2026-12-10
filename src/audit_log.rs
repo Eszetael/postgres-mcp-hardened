@@ -382,6 +382,108 @@ pub(crate) fn sql_fingerprint(sql: &str) -> String {
     hex(&result).chars().take(16).collect()
 }
 
+// --- Fail-closed state ---
+//
+// Until 0.1.14 a write that failed was counted and reported on stderr, and the query's rows went
+// out anyway: with the log's disk full the server answered hundreds of queries that no durable
+// record will ever show (B4, 2026-12-09). A trail that silently stops is worse than none, because
+// the operator believes it. With `MCP_AUDIT_LOG` set the default is now fail-closed: a request
+// whose record could not be written gets an error instead of its result, and `/ready` answers 503
+// until a write succeeds again. `MCP_AUDIT_FAIL_OPEN=1` restores the old order of priorities for
+// deployments that prefer availability, and says so loudly at start-up.
+
+/// Whether the last write to the audit file succeeded. Starts true: nothing has failed yet.
+static AUDIT_OK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+thread_local! {
+    /// Writes that failed on THIS thread. A request runs on one thread from start to finish, so
+    /// comparing this before and after tells the request whether ITS record reached the file — a
+    /// global counter would also catch other requests' failures, which is safe but not precise.
+    static THREAD_FAILURES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// `MCP_AUDIT_FAIL_OPEN=1` (or `true`): answer even when the record could not be written.
+pub(crate) fn audit_fail_open() -> bool {
+    std::env::var("MCP_AUDIT_FAIL_OPEN").is_ok_and(|v| matches!(v.trim(), "1" | "true"))
+}
+
+/// True when a failed audit write must stop the result: a durable log is configured and the
+/// operator has not chosen availability over it.
+pub(crate) fn audit_fail_closed() -> bool {
+    std::env::var("MCP_AUDIT_LOG").is_ok_and(|p| !p.trim().is_empty()) && !audit_fail_open()
+}
+
+/// Whether the last attempt to append to the audit file succeeded.
+pub(crate) fn audit_healthy() -> bool {
+    AUDIT_OK.load(Ordering::SeqCst)
+}
+
+/// How many audit writes have failed on the calling thread so far.
+pub(crate) fn thread_audit_failures() -> u64 {
+    THREAD_FAILURES.with(|c| c.get())
+}
+
+/// The refusal a client receives when its record could not be written.
+pub(crate) const AUDIT_REFUSAL: &str = "the audit log (MCP_AUDIT_LOG) cannot be written, so this \
+     request is refused and no result is returned: the server is fail-closed on its audit trail. \
+     Free space on the log's file system or fix its permissions; requests are served again as soon \
+     as a record can be written. MCP_AUDIT_FAIL_OPEN=1 trades this guarantee for availability.";
+
+/// While the log is failing, tries one record to find out whether it has recovered. Returns
+/// whether the log is (now) writable. Cheap when healthy: no write at all.
+///
+/// The probe is itself a record (`audit_resumed`), so the moment the trail came back is in the
+/// trail, and nothing is written while the disk is still full.
+pub(crate) fn audit_probe_recovery() -> bool {
+    static PROBE: Mutex<()> = Mutex::new(());
+    if audit_healthy() {
+        return true;
+    }
+    let _one_at_a_time = PROBE.lock().unwrap_or_else(|p| p.into_inner());
+    if audit_healthy() {
+        return true;
+    }
+    let mut extra = serde_json::Map::new();
+    extra.insert(
+        "failed_writes_total".into(),
+        json!(METRICS.audit_write_failed.load(Ordering::Relaxed)),
+    );
+    audit_record("server", "audit_resumed", None, extra).is_ok()
+}
+
+/// Appends one line, whole or not at all.
+///
+/// The line and its newline go to the kernel in one buffer. A short write (the disk filled up
+/// halfway) leaves a fragment that is neither a record nor nothing: B4 found `--verify-audit`
+/// reporting "invalid JSON" at the torn line, and every later record chained to an entry that was
+/// never complete. So on any error the file is cut back to the length it had before this write.
+fn append_whole_line(path: &str, line: &str) -> std::io::Result<()> {
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
+    let before = f.metadata()?.len();
+    let mut buf = Vec::with_capacity(line.len() + 1);
+    buf.extend_from_slice(line.as_bytes());
+    buf.push(b'\n');
+    write_or_cut_back(&mut f, &buf, |w| w.set_len(before))
+}
+
+/// One `write_all`; on error, `cut_back` restores the previous length. Separate from the file
+/// handling so a test can make the write fail halfway, which a real disk does only when full.
+fn write_or_cut_back<W: std::io::Write>(
+    w: &mut W,
+    buf: &[u8],
+    cut_back: impl FnOnce(&mut W) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    if let Err(e) = w.write_all(buf) {
+        // Shrinking never needs free space. If even this fails the verifier will point at the line.
+        let _ = cut_back(w);
+        return Err(e);
+    }
+    Ok(())
+}
+
 // --- Main audit function ---
 pub(crate) fn audit(tool: &str, decision: &str, sql: Option<&str>) {
     audit_extra(tool, decision, sql, serde_json::Map::new())
@@ -400,6 +502,37 @@ pub(crate) fn audit_extra(
     sql: Option<&str>,
     extra: serde_json::Map<String, Value>,
 ) {
+    // The outcome is not lost by ignoring it here: a failure marks the log unhealthy and is counted
+    // on this thread, which is what the request path checks before it lets a result go.
+    let _ = audit_record(tool, decision, sql, extra);
+}
+
+/// As `audit_extra`, and says whether the record reached the durable log (`Ok` when no log is
+/// configured: stderr is the whole trail then, and it cannot be "full").
+pub(crate) fn audit_record(
+    tool: &str,
+    decision: &str,
+    sql: Option<&str>,
+    extra: serde_json::Map<String, Value>,
+) -> Result<(), String> {
+    audit_record_at(
+        std::env::var("MCP_AUDIT_LOG").ok(),
+        tool,
+        decision,
+        sql,
+        extra,
+    )
+}
+
+/// `audit_record` with the file named by the caller, so a test can fail one write without pointing
+/// the process-wide `MCP_AUDIT_LOG` somewhere broken.
+fn audit_record_at(
+    log: Option<String>,
+    tool: &str,
+    decision: &str,
+    sql: Option<&str>,
+    extra: serde_json::Map<String, Value>,
+) -> Result<(), String> {
     // 1. Timestamp (sekundy od epoki)
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -459,33 +592,61 @@ pub(crate) fn audit_extra(
 
     // 5. Extend the entry with the chain fields
     let mut full_entry = entry;
-    full_entry["prev"] = Value::String(prev_hash);
+    full_entry["prev"] = Value::String(prev_hash.clone());
     full_entry["hash"] = Value::String(current_hash.clone());
 
     // 6. Aktualizacja stanu globalnego (the guard stays held through the append below, so the file
-    //    order is the sequence order)
+    //    order is the sequence order). Rolled back below if the append fails.
     *prev_guard = current_hash;
 
-    // 7. Output: stderr (stream) + the durable file (MCP_AUDIT_LOG) for tamper evidence across restarts.
+    // 7. Output: the durable file (MCP_AUDIT_LOG) for tamper evidence across restarts, and stderr.
     let line = serde_json::to_string(&full_entry).expect("serializacja full_entry");
-    eprintln!("AUDIT {}", line);
-    if let Ok(path) = std::env::var("MCP_AUDIT_LOG") {
-        use std::io::Write;
-        // A failed write MUST be visible. Previously `if let Ok(...)` swallowed the error silently:
-        // a typo in the path or an unmounted volume meant the audit was dead from the first second,
-        // while the server answered normally and no counter moved.
-        let res = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .and_then(|mut f| writeln!(f, "{}", line));
-        if let Err(e) = res {
-            METRICS.audit_write_failed.fetch_add(1, Ordering::Relaxed);
-            eprintln!("AUDIT WRITE FAILED ({}): {}", path, e);
-        } else {
+    let Some(path) = log else {
+        eprintln!("AUDIT {}", line);
+        return Ok(());
+    };
+    // A failed write MUST be visible. Previously `if let Ok(...)` swallowed the error silently:
+    // a typo in the path or an unmounted volume meant the audit was dead from the first second,
+    // while the server answered normally and no counter moved.
+    match append_whole_line(&path, &line) {
+        Ok(()) => {
+            eprintln!("AUDIT {}", line);
+            if !AUDIT_OK.swap(true, Ordering::SeqCst) {
+                eprintln!("AUDIT: the log at {} is writable again.", path);
+            }
             // The mark moves only AFTER the entry is durably appended. The other order would let a
             // crash between the two leave a mark ahead of the log and cry truncation on every start.
             write_hwm(seq, full_entry["hash"].as_str().unwrap_or_default());
+            Ok(())
+        }
+        Err(e) => {
+            // The entry is not in the file, so the chain must not move past it: the next record
+            // takes this sequence number and links to the last one that IS in the file. Leaving
+            // the state advanced broke the chain at the first write after the disk recovered
+            // ("entry points at a different predecessor", B4).
+            *prev_guard = prev_hash;
+            AUDIT_SEQ.store(seq - 1, Ordering::Relaxed);
+            METRICS.audit_write_failed.fetch_add(1, Ordering::Relaxed);
+            THREAD_FAILURES.with(|c| c.set(c.get() + 1));
+            let was_ok = AUDIT_OK.swap(false, Ordering::SeqCst);
+            // The record itself still goes to stderr, marked, so it is not lost twice.
+            eprintln!(
+                "AUDIT WRITE FAILED ({}): {} — not in the log: {}",
+                path, e, line
+            );
+            if was_ok {
+                eprintln!(
+                    "AUDIT: the log at {} cannot be written ({}). {}",
+                    path,
+                    e,
+                    if audit_fail_open() {
+                        "MCP_AUDIT_FAIL_OPEN=1: requests are still served, without durable records."
+                    } else {
+                        "Requests are refused and /ready answers 503 until a record can be written."
+                    }
+                );
+            }
+            Err(e.to_string())
         }
     }
 }
@@ -904,6 +1065,129 @@ mod tests {
         assert_ne!(first, doctored.lines().next().unwrap());
         let err = verify_audit_content(&doctored, &[], None).unwrap_err();
         assert!(err.contains("not in the form this server writes"), "{err}");
+    }
+
+    /// A writer that accepts `room` bytes and then reports a full disk, the way `write(2)` does when
+    /// the file system fills halfway through a line.
+    struct FillsUp {
+        data: Vec<u8>,
+        room: usize,
+    }
+    impl std::io::Write for FillsUp {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.room == 0 {
+                return Err(std::io::Error::other("No space left on device"));
+            }
+            let n = buf.len().min(self.room);
+            self.data.extend_from_slice(&buf[..n]);
+            self.room -= n;
+            Ok(n)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// B4: the disk filled mid-line, and the torn line made `--verify-audit` fail at "invalid JSON"
+    /// for the rest of the log's life. A line is now written whole or not at all.
+    #[test]
+    fn a_line_cut_short_by_a_full_disk_is_removed_again() {
+        let before = b"{\"seq\":1}\n".to_vec();
+        let mut w = FillsUp {
+            data: before.clone(),
+            room: 7,
+        };
+        let len = before.len();
+        let r = write_or_cut_back(&mut w, b"{\"seq\":2,\"tool\":\"query\"}\n", |w| {
+            w.data.truncate(len);
+            Ok(())
+        });
+        assert!(r.is_err());
+        assert_eq!(w.data, before, "a partial line was left behind");
+        // With room, the same call writes the whole line.
+        let mut w = FillsUp {
+            data: before.clone(),
+            room: 1000,
+        };
+        write_or_cut_back(&mut w, b"{\"seq\":2}\n", |_| Ok(())).unwrap();
+        assert!(w.data.ends_with(b"{\"seq\":2}\n"));
+    }
+
+    /// A record that could not be written must not move the chain: the next record takes its sequence
+    /// number and links to the last entry that is actually in the file. Before 0.1.14 the state moved
+    /// anyway, and the first write after the disk recovered broke the chain.
+    #[test]
+    fn a_failed_write_leaves_the_chain_where_the_file_is_and_is_reported() {
+        let dir = std::env::temp_dir().join(format!("failw-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("a.log");
+        std::fs::remove_file(&log).ok();
+        let _g = LOG_ENV.lock().unwrap_or_else(|p| p.into_inner());
+        // Pointed at the good file for the whole test, so records other tests write meanwhile land in
+        // it too and keep it contiguous. The failure goes to a path that cannot be opened.
+        std::env::set_var("MCP_AUDIT_LOG", &log);
+        let good = Some(log.to_string_lossy().to_string());
+        let bad = Some(dir.join("no-such-dir/a.log").to_string_lossy().to_string());
+        let m = serde_json::Map::new;
+        assert!(audit_record_at(good.clone(), "t", "allowed", None, m()).is_ok());
+        let fails = thread_audit_failures();
+        let r = audit_record_at(bad, "t", "allowed", Some("SELECT 1"), m());
+        assert!(r.is_err());
+        assert_eq!(
+            thread_audit_failures(),
+            fails + 1,
+            "the failure was not counted"
+        );
+        assert!(audit_record_at(good, "t", "allowed", None, m()).is_ok());
+        assert!(
+            audit_healthy(),
+            "a successful write did not clear the failure"
+        );
+        std::env::remove_var("MCP_AUDIT_LOG");
+        let body = std::fs::read_to_string(&log).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+        // The file may start mid-chain (earlier records went elsewhere), so check the links rather
+        // than the genesis: each entry's `prev` is the previous entry's `hash`, and `seq` is contiguous.
+        let entries: Vec<Value> = body
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert!(entries.len() >= 2);
+        for w in entries.windows(2) {
+            assert_eq!(
+                w[1]["prev"], w[0]["hash"],
+                "chain broken after a failed write"
+            );
+            assert_eq!(
+                w[1]["seq"].as_u64().unwrap(),
+                w[0]["seq"].as_u64().unwrap() + 1,
+                "sequence gap after a failed write"
+            );
+        }
+    }
+
+    #[test]
+    fn fail_closed_is_the_default_and_fail_open_has_to_be_asked_for() {
+        let _g = LOG_ENV.lock().unwrap_or_else(|p| p.into_inner());
+        std::env::remove_var("MCP_AUDIT_FAIL_OPEN");
+        std::env::remove_var("MCP_AUDIT_LOG");
+        assert!(
+            !audit_fail_closed(),
+            "no log file, nothing to fail closed on"
+        );
+        // A real, writable path: other tests running meanwhile may write records into it.
+        let log = std::env::temp_dir().join(format!("fc-{}.log", std::process::id()));
+        std::env::set_var("MCP_AUDIT_LOG", &log);
+        assert!(audit_fail_closed());
+        for (v, open) in [("1", true), ("true", true), ("0", false), ("yes", false)] {
+            std::env::set_var("MCP_AUDIT_FAIL_OPEN", v);
+            assert_eq!(audit_fail_open(), open, "{v}");
+            assert_eq!(audit_fail_closed(), !open, "{v}");
+        }
+        std::env::remove_var("MCP_AUDIT_FAIL_OPEN");
+        std::env::remove_var("MCP_AUDIT_LOG");
+        std::fs::remove_file(&log).ok();
+        std::fs::remove_file(format!("{}.hwm", log.display())).ok();
     }
 
     /// Entries written from many threads must verify: the sequence number used to be drawn before the

@@ -196,6 +196,7 @@ pub(crate) const KNOWN_VARS: &[&str] = &[
     "MCP_ALLOW_SCHEMAS",
     "MCP_PROTOCOL_PREVIEW",
     "MCP_ALLOW_TABLES",
+    "MCP_AUDIT_FAIL_OPEN",
     "MCP_AUDIT_HMAC_KEY",
     "MCP_AUDIT_HMAC_KEYS_OLD",
     "MCP_AUDIT_HMAC_KEY_FILE",
@@ -951,6 +952,7 @@ pub(crate) fn preflight_config() {
         "MCP_TRUST_PROXY",
         "MCP_SHOW_PARTITIONS",
         "MCP_STRUCTURED_CONTENT",
+        "MCP_AUDIT_FAIL_OPEN",
     ] {
         if let Ok(v) = std::env::var(var) {
             if !matches!(v.trim(), "0" | "1" | "true" | "false" | "") {
@@ -959,6 +961,21 @@ pub(crate) fn preflight_config() {
                     var, v
                 ));
             }
+        }
+    }
+    // Loudly, because it lowers a guarantee: without it a failed audit write stops the result.
+    if crate::audit_log::audit_fail_open() {
+        if std::env::var("MCP_AUDIT_LOG").is_ok_and(|p| !p.trim().is_empty()) {
+            eprintln!(
+                "WARNING: MCP_AUDIT_FAIL_OPEN=1 — when the audit log cannot be written (disk full, \
+                 permissions, a removed volume) queries are still answered and their records exist \
+                 only on stderr. Unset it to refuse queries instead (the default)."
+            );
+        } else {
+            eprintln!(
+                "MCP_AUDIT_FAIL_OPEN is set but MCP_AUDIT_LOG is not, so it changes nothing: \
+                 without a log file there is no write that can fail."
+            );
         }
     }
     if let Ok(v) = std::env::var("MCP_RESERVED_AUTH_SLOTS") {
