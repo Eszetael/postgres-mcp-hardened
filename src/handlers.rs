@@ -388,7 +388,15 @@ pub(crate) fn handle_explain_query(args: &Value) -> Value {
         if analyze {
             capped
         } else {
-            sql.to_string()
+            // the caller's statement, uncapped, but in the canonical form (decimal numbers for
+            // PostgreSQL 13 to 15, N1 of the 0.1.13 re-review)
+            match validate::canonical_text(sql) {
+                Ok(c) => c,
+                Err(e) => {
+                    audit("explain_query", "denied_validation", Some(sql));
+                    return err_content(-32602, e.to_string());
+                }
+            }
         }
     };
     let opts = if analyze {
@@ -782,8 +790,17 @@ pub(crate) fn handle_simulate_index(args: &Value) -> Value {
     // it names the table, its columns, the filter and the planner's row estimates, and repeated with
     // different constants those estimates are an oracle for values nobody was allowed to read. The
     // same hole was found and closed for EXPLAIN once already; a new tool reopened it.
+    // planned as the canonical text, like every other statement sent to PostgreSQL (N1 of the
+    // 0.1.13 re-review: this path sent the caller's text verbatim)
+    let canonical = match validate::canonical_text(sql) {
+        Ok(c) => c,
+        Err(e) => {
+            audit("simulate_index", "denied_validation", Some(sql));
+            return err_content(-32602, e.to_string());
+        }
+    };
     if surface::active() {
-        match cost_guard(sql, f64::MAX, db) {
+        match cost_guard(&canonical, f64::MAX, db) {
             Ok(()) => {}
             Err(CostErr::OutsideSurface(e)) => {
                 audit("simulate_index", "denied_surface", Some(sql));
@@ -806,7 +823,7 @@ pub(crate) fn handle_simulate_index(args: &Value) -> Value {
         }
     }
 
-    match db::simulate_index(sql, &schema, &table, &columns, &method, db) {
+    match db::simulate_index(&canonical, &schema, &table, &columns, &method, db) {
         Ok(v) => {
             audit("simulate_index", "allowed", Some(sql));
             ok_content(&v)

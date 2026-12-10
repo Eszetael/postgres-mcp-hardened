@@ -1,5 +1,164 @@
 # Changelog
 
+## 0.1.13 — 2026-12-09 — sqlparser 0.64
+
+The parser under the validator moves from sqlparser 0.63 to 0.64. A parser upgrade is the riskiest
+change this project makes (0.63 quietly started accepting `ORDER BY ... USING OPERATOR(s.op)`, R15
+of 0.1.12), so it was done as a review rather than a version bump: the changed AST types and the
+parser's dialect hooks were read, syntax the new parser builds that PostgreSQL does not have is
+refused by name, and 0.1.12 and this build were run side by side. The first round of that review
+missed one parser change (typed literals, below) and closed one hole only half way (the size
+estimate); an independent review of the branch found both, and this entry describes the state after
+its fixes. Reading the joins found four holes that are in 0.1.12 and earlier, listed second.
+
+### What sqlparser 0.64 changed, and what the validator does with it
+
+- **`type 'literal'` for any name.** 0.63 parsed the typed-literal form only for types it knows by
+  keyword (`int4 '5'`, `date '..'`, `regclass '..'`) and for `xml`. 0.64 parses it for any
+  non-reserved name (`is_custom_type_typed_string`), so `vpeek '(1)'` built a value of a view's row
+  type and `dpeek '150'` ran a domain's CHECK; the fuzzer found
+  `/*a/*$$ #*/b*/ SELECT current_setting(E$$data_directory'--%' )` allowed (seed 90210331), where
+  `E$$data_directory` is read as a type name. The form is now accepted only for built-in types:
+  the keyword types 0.63 accepted, the reg* types (which keep their surface rule) and a short list
+  of `pg_catalog` base types (`name`, `inet`, `xid8`, `tsvector`, the range types...), each also
+  in its `pg_catalog.`-qualified and quoted spelling (`pg_catalog.date '..'`, `"date" '..'`).
+  Any other type, an extension's included (`citext`, `hstore`, `vector`), is refused in this form
+  with a message naming it and pointing to `CAST('..' AS t)` and `'..'::t`, which are unchanged.
+- `IN` is one node, `Expr::In`, whose right-hand side is an `InTarget` (list, subquery, `UNNEST`,
+  table). Lists and subqueries keep every rule they had. `IN UNNEST(..)` (BigQuery; PostgreSQL
+  rejects it), `IN <table or table function>` and `GLOBAL IN` (both dialect-gated off) are refused by
+  name. `IN ((SELECT ..), 2)`, a list whose element is a subquery, now parses.
+- `JOIN .. USING (..) AS alias` (PostgreSQL 14) is a new `JoinConstraint` variant. The join rule
+  matched constraints with a `_ => {}` arm, which would have waved it past the redaction check that
+  `USING (ssn)` meets; that arm is gone, the alias form gets the same check, and the alias is a row
+  reference (`to_jsonb(j)` returns the join columns as one value).
+- `FROM ONLY t`, `FROM ONLY (t)` and `FROM t *` are an `inheritance` marker on the table instead of
+  a misparse (see below). Index hints (MySQL, SQLite) share one field now; dialect-gated off and
+  refused if they appear.
+- `a IS b` for an arbitrary `b` (SQLite) is dialect-gated off and refused if it appears.
+  `DataType::Collate`, `ArrayElemTypeDef::ParenthesisNotNull` and `DataType::Object` are gated off
+  too; the reg* recogniser reads through the first two.
+- `TABLE x` keeps its names as identifiers rather than strings. `(TABLE x)` now parses.
+- Integer literals `0x1F`, `0o17` and `0b101` (PostgreSQL 16) are numbers; 0.63 made `0x1F` the bit
+  string `X'1F'`. Every integer literal written in hex, octal, binary or with underscores is
+  rewritten in decimal (`31`, `1000` for `1_000`) in each text this server sends to PostgreSQL: the
+  canonical text, the paged form (`offset` > 0), the statement `explain_query` plans without
+  `analyze`, the one `simulate_index` plans, and the operator probes. PostgreSQL 13 to 15 read
+  `0x1F` as `0 AS x1F` and `1_000` as `1 AS _000`. Other numbers (`1.5`, `2e8`) read the same on
+  every version and are sent as written. Verified on PostgreSQL 13, where `LIMIT 0x7FFFFFFF` was a
+  database error and now runs; the paged form was found missing by the re-review and is covered by
+  the fuzzer and an acceptance case now.
+- Named arguments may be written `name := value`, like `=>`. The argument rule of
+  `current_setting` now reads named arguments of either spelling, not only the first positional one.
+- Other dialect hooks PostgreSQL turns on in 0.64, each read: `TRIM(FROM x, chars)`, a comparison as
+  the low bound of `BETWEEN`, `~~`/`!~~` tokens, `AS [NOT] MATERIALIZED` CTEs, a bare `SELECT`,
+  string literals no longer accepted as aliases; the rest (`CREATE GROUP`, `ALTER .. ATTACH
+  PARTITION`, column `OPTIONS (..)`, `COPY .. FROM STDIN` data) belong to statements that are writes.
+- Statements 0.63 could not parse and 0.64 can are all writes and stay refused: `REFRESH
+  MATERIALIZED VIEW`, `CREATE RULE`/`AGGREGATE`/`FOREIGN TABLE`/`USER MAPPING`, `GRANT role`,
+  `GRANT .. ON ROUTINE`, `ALTER DEFAULT PRIVILEGES`, `ALTER MATERIALIZED VIEW`, `ALTER TRIGGER`,
+  `DROP RULE`, `BEGIN ATOMIC` bodies, `INSERT .. OVERRIDING`, `ON CONFLICT (..) WHERE`. Their
+  refusal now names the statement kind instead of the leading keyword.
+- Rendering: a prefix minus before an operator character gets a space. 0.63 wrote `SELECT - -1` as
+  `SELECT --1`, which PostgreSQL reads as a comment; the round-trip gate refused it, so it was a false
+  refusal rather than a bypass.
+- The expression check now matches every `Expr` variant by name instead of ending in `_ => {}`.
+  Forms of other dialects that the PostgreSQL dialect still builds (`a MEMBER OF(..)`,
+  `a RLIKE b`, `CONVERT(x USING c)`, `PRIOR`, charset introducers, and the gated-off `MAP`,
+  dictionary, lambda, `MATCH .. AGAINST`, `(+)`) are refused by name; until now they went through
+  to fail in PostgreSQL. The other matches this release touched (join kinds, join constraints,
+  `IN` targets, `FROM` items) have no `_` arm either. Older helpers behind these checks still have
+  one: the read-only test of a query body (its `_` refuses), the `FROM`-item collector of the
+  implicit-code check (its `_` refuses), the reg* recogniser and the operator-site collector; they
+  were not re-audited arm by arm in this release.
+
+### The folded-constant estimate: wider, and still partial
+
+PostgreSQL folds a constant expression while planning, so `repeat('x', 200000000)` costs the
+backend 200 MB before any limit here applies ([THREAT_MODEL.md, residual risks](THREAT_MODEL.md#residual-risks-unfixed-and-named):
+49 bytes of SQL, 5.9 GB of backend memory). **Constant-folding amplification during planning is
+only partly covered in 0.1.13**; a structural fix is planned for 0.1.14.
+
+What changed: the estimate read a count only as a plain integer literal, so the same statement
+written any other way went through and built 200 MB on PostgreSQL 17 (verified by the independent
+review): `'200000000'`, `2e8::int`, `+200000000`, `int '200000000'`, `CAST('200000000' AS int)`,
+`/`, `%`, `<<`, `abs()`, `greatest()`, `(SELECT 200000000)`, `repeat(repeat('x','10000'),'20000')`,
+`lpad('x','200000000')` and `1_000_000_000`. For `repeat`, `lpad`, `rpad`, `array_fill` and
+`replace`, a count is now evaluated through numeric strings, scientific notation, casts, typed
+literals, signs, arithmetic, the common numeric functions and a scalar `SELECT const`. A count that
+contains no column, parameter, array subscript, field access or subquery over a relation, and that
+the estimate still cannot evaluate, is refused. Anything containing one of those is treated as a
+run-time value and allowed, so `repeat('x', (ARRAY[200000000])[1])` and a count taken from
+`generate_series` are not caught. The unit being repeated is sized when it is a literal, a
+concatenation or a nested amplifier; any other constant call is assumed to be about the size of its
+arguments, which is wrong for calls whose output is larger than their input.
+
+Known gaps, each building about 200 MB on PostgreSQL 17 in the re-review and listed in
+THREAT_MODEL.md: `format` widths (`format('%200000000s', 'x')`, `format('%*s', 200000000, 'x')`),
+`regexp_replace` with a large replacement, a unit whose size the model gets wrong
+(`repeat(md5('x'), 7000000)`, `repeat(version(), 1000000)`, `repeat(format('%1000s','x'), 200000)`),
+array-subscript and `generate_series` counts, and `translate`, `overlay`, `concat_ws` and `to_char`.
+Run-time growth (`string_agg` over `generate_series`) is bounded by the statement timeout, not by
+this check. Until 0.1.14, a memory limit on the database is what bounds the rest.
+
+### Found while reading the joins (present in 0.1.12 and earlier)
+
+Each was reproduced against the 0.1.12 binary on PostgreSQL 17 by the independent review.
+
+- **A `USING` or `NATURAL` join in a set-operation branch or in parentheses walked past the
+  redaction rule.** The rule read the joins of a query's top-level SELECT only. With
+  `MCP_REDACT_COLUMNS=password`, `SELECT 1 UNION ALL SELECT count(*) FROM staff JOIN guesses USING
+  (password)` and `SELECT count(*) FROM (staff JOIN guesses USING (password))` answered whether a
+  guessed value was present: the equality oracle 0.1.8 closed at the top level, needing no
+  privileges. Every join of a query body is read now.
+- **`FROM ONLY x` and `FROM ONLY (x)` were misread.** 0.63 read `ONLY x` as a table named `only`
+  with the alias `x`, and `ONLY (x)` as a call to a function named `only`, so the rules looked up the
+  word "only". As a superuser, `SELECT data FROM ONLY pg_largeobject`, `SELECT * FROM ONLY
+  pg_statistic` and `SELECT * FROM ONLY (pg_toast.pg_toast_2619)` returned raw storage (those
+  relations are readable only by a superuser by default, and the role `--print-setup-sql` creates is
+  not one). With a surface allowlist, `SELECT * FROM ONLY vpeek` ran the function inside the view
+  past the implicit-code check and returned the value it read. 0.64 parses the marker and every
+  rule sees the name.
+- **`.. UNION ALL TABLE v` ran a view's functions past a surface.** `TABLE v` is not a table factor,
+  so the implicit-code check never listed its view: `SELECT 1 UNION ALL TABLE vpeek` returned the
+  value the view's SECURITY DEFINER function read from a table outside the surface. `(TABLE v)`, new
+  with 0.64, would have had the same gap; both are listed now.
+- **`repeat('x', 20_000_000)` was not sized** (the underscore spelling), with the other spellings
+  in the section above.
+
+### Decisions that changed between 0.1.12 and this build
+
+Over 18,728 statements (both versions' test literals, the fuzz seeds, the adversarial corpus, 227
+ordinary queries and 20,000 fuzzer mutants) in three modes (redaction off, on, and a surface),
+before the independent review's fixes: 40 statements went from refused to allowed, all PostgreSQL
+syntax 0.63 could not parse (an empty `SELECT`, `(TABLE x)`, `t *`, `IN ((SELECT ..), 2)`,
+`x::text COLLATE "C"`, `USING (..) AS alias`), and 8 without redaction and 17 with it went from
+allowed to refused (the holes above, `IN UNNEST`, and a fuzzed `EXPLAIN ANALYZE` with an empty
+`SELECT` that 0.63 misread as `EXPLAIN SELECT`). That first differential did not include typed
+literals of user types, which the review found. After the fixes, the 227 ordinary queries give the
+same decision as 0.1.12 in all three modes, and every change on the review's 646 attack runs
+(statement and mode) against the first build is one of: a typed literal of a user type refused,
+size amplification refused, `current_setting` through a named argument refused, and decimal
+numbers in the canonical text, which now run on PostgreSQL 13.
+
+Text that both versions accept reaches PostgreSQL differently in four observed cases, each closer to
+what the caller wrote: `.. UNION ALL TABLE "VPeek"` (0.63 dropped the quotes, so PostgreSQL read
+`vpeek`, another relation), `0x1F` and `0o17` (0.63 sent `X'1F'` and `0 AS o17`; now `31` and
+`15`), and `ONLY (users)` (spacing only).
+
+### Dependencies
+
+- `rand` is no longer a direct dependency. It was used only by the tests, to generate RSA keys, and
+  `rand` 0.10 implements `rand_core` 0.10, whose traits `rsa` 0.9 does not accept; the tests take
+  `OsRng` from `rsa::rand_core` instead. Nothing at run time used `rand`: session ids and the
+  per-process comparison key are UUID v4 from the operating system's generator (`getrandom`), and the
+  fuzzer's generator is its own deterministic xorshift by design. `rand` 0.8 and 0.10 remain in the
+  tree through `jsonwebtoken`, `rsa` and `postgres-protocol`.
+- `serde_json` 1.0.157 (RUSTSEC-2026-0649, -0650 and -0659, published 2026-12-06), and `serde`,
+  `sha2` and `pin-project-lite` off yanked releases. RUSTSEC-2026-0620 (`curve25519-dalek`, AVX-512
+  backend) is recorded as an exception: the 4.x line `jsonwebtoken` needs has no fix, the backend is
+  built only by a nightly compiler, and an RS256-only verifier never runs Ed25519.
+
 ## 0.1.12 — 2026-11-23 — a second audit of the published 0.1.11
 
 Our own audit of the released 0.1.11, in two halves: a read of the modules the first audit left out

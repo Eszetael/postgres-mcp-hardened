@@ -1,6 +1,6 @@
 [package]
 name = "postgres-mcp-hardened"
-version = "0.1.12"
+version = "0.1.13"
 edition = "2021"
 description = "Secure read-only PostgreSQL MCP server in Rust — a hardened alternative to the deprecated @modelcontextprotocol/server-postgres. AST-validated SELECT-only, timeouts, EXPLAIN cost guard, OAuth 2.1."
 license = "MIT"
@@ -10,7 +10,7 @@ repository = "https://github.com/Eszetael/postgres-mcp-hardened"
 readme = "README.md"
 
 [dependencies]
-sqlparser = { version = "0.63.0", features = ["visitor"] }
+sqlparser = { version = "0.64.0", features = ["visitor"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["arbitrary_precision"] }
 tokio = { version = "1", features = ["full"] }
@@ -36,7 +36,6 @@ webpki-roots = "1"
 
 [dev-dependencies]
 rsa = { version = "0.9", features = ["pem"] }
-rand = "0.8"
 
 # The release profile was never set, so the shipped binary carried debug symbols it has no use for:
 # 18.9 MB, of which 5.3 MB was symbol table. Stripping is not cosmetic here — this is a security tool

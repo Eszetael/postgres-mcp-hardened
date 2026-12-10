@@ -3,8 +3,9 @@
 use once_cell::sync::Lazy;
 use sqlparser::ast::{
     BinaryOperator, Distinct, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr,
-    JoinConstraint, JoinOperator, LimitClause, ObjectName, OrderBy, OrderByKind, Query, SelectItem,
-    SetExpr, Statement, TableAlias, TableFactor, Value, Visit, Visitor,
+    InTarget, Join, JoinConstraint, JoinOperator, LimitClause, ObjectName, OrderBy, OrderByKind,
+    Query, SelectItem, SetExpr, Statement, TableAlias, TableFactor, TableWithJoins, Value, Visit,
+    Visitor,
 };
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
@@ -476,7 +477,9 @@ impl SecurityScanner {
     fn table_branches(&mut self, se: &SetExpr) -> ControlFlow<()> {
         match se {
             SetExpr::Table(t) => {
-                let Some(table) = t.table_name.as_deref() else {
+                // `Ident` since sqlparser 0.64 (a `String` before); `.value` is the name as written,
+                // without quotes, which is what the comparisons below were always made against.
+                let Some(table) = t.table_name.as_ref().map(|i| i.value.as_str()) else {
                     self.hit =
                         Some("a TABLE statement with no readable name — refused unread".into());
                     return ControlFlow::Break(());
@@ -484,7 +487,7 @@ impl SecurityScanner {
                 let parts: Vec<String> = t
                     .schema_name
                     .iter()
-                    .map(|s| s.to_lowercase())
+                    .map(|s| s.value.to_lowercase())
                     .chain([table.to_lowercase()])
                     .collect();
                 if let Some(r) = raw_storage_parts(&parts) {
@@ -598,77 +601,137 @@ impl SecurityScanner {
     /// it joins on depends on the schema, which this validator does not have. Both are refused while
     /// redaction is configured. A natural join is a poor idea in a generated query anyway, because
     /// adding a column to a table silently changes what it means.
+    ///
+    /// Every join of the query's own body is read, not only those of a top-level SELECT: a branch
+    /// of a set operation is a SELECT that is not a query of its own, and `(a JOIN b USING (ssn))`
+    /// is a join inside a table factor. Both walked past this check until 0.1.13 (found while
+    /// adding the `USING (..) AS alias` form of sqlparser 0.64).
     fn join_constraint_evasion(&mut self, q: &Query) -> ControlFlow<()> {
         if !self.redaction_on {
             return ControlFlow::Continue(());
         }
-        let SetExpr::Select(sel) = q.body.as_ref() else {
-            return ControlFlow::Continue(());
-        };
-        for twj in &sel.from {
-            for join in &twj.joins {
-                let constraint = match &join.join_operator {
-                    JoinOperator::Join(c)
-                    | JoinOperator::Inner(c)
-                    | JoinOperator::Left(c)
-                    | JoinOperator::LeftOuter(c)
-                    | JoinOperator::Right(c)
-                    | JoinOperator::RightOuter(c)
-                    | JoinOperator::FullOuter(c)
-                    | JoinOperator::Semi(c)
-                    | JoinOperator::LeftSemi(c)
-                    | JoinOperator::RightSemi(c)
-                    | JoinOperator::Anti(c)
-                    | JoinOperator::LeftAnti(c)
-                    | JoinOperator::RightAnti(c)
-                    | JoinOperator::CrossJoin(c)
-                    | JoinOperator::StraightJoin(c) => c,
-                    // Joins PostgreSQL does not have. No `_` arm, and refused rather than skipped: the
-                    // old `_ => continue` meant a join kind added by a parser upgrade was waved
-                    // through the very check that reads join constraints, so the upgrade has to stop
-                    // the build here and an unwritten rule must refuse, not pass.
-                    JoinOperator::CrossApply
-                    | JoinOperator::OuterApply
-                    | JoinOperator::AsOf { .. }
-                    | JoinOperator::ArrayJoin
-                    | JoinOperator::LeftArrayJoin
-                    | JoinOperator::InnerArrayJoin => {
-                        self.evasion = Some(
-                            "a join kind PostgreSQL does not have, refused because no rule here \
-                             was written for it while redaction is configured"
-                                .into(),
-                        );
-                        return ControlFlow::Break(());
-                    }
-                };
-                match constraint {
-                    JoinConstraint::Using(cols) => {
-                        for c in cols {
-                            let n = last_part_name(c).unwrap_or_default();
-                            if is_redacted(&n) {
-                                self.evasion = Some(format!(
-                                    "joining on the redacted column `{}` with USING — the join \
-                                     answers whether a value is present without ever selecting it",
-                                    n
-                                ));
-                                return ControlFlow::Break(());
-                            }
+        let mut joins = Vec::new();
+        joins_in_body(&q.body, &mut joins);
+        for join in joins {
+            let Some(constraint) = join_constraint(&join.join_operator) else {
+                self.evasion = Some(
+                    "a join kind PostgreSQL does not have, refused because no rule here \
+                     was written for it while redaction is configured"
+                        .into(),
+                );
+                return ControlFlow::Break(());
+            };
+            // No `_` arm here either. sqlparser 0.64 added `USING (..) AS alias` (PostgreSQL 14's
+            // join_using_alias) as a variant of its own, and the `_ => {}` this match had would
+            // have let `JOIN g USING (ssn) AS j` past the rule that `JOIN g USING (ssn)` meets.
+            match constraint {
+                JoinConstraint::Using(cols) | JoinConstraint::UsingAlias(cols, _) => {
+                    for c in cols {
+                        // An unreadable part is refused, like everywhere else in this file.
+                        let n = last_part_name(c).unwrap_or_else(|| UNREADABLE_NAME.to_string());
+                        if n == UNREADABLE_NAME {
+                            self.evasion = Some("a USING column whose name cannot be read".into());
+                            return ControlFlow::Break(());
+                        }
+                        if is_redacted(&n) {
+                            self.evasion = Some(format!(
+                                "joining on the redacted column `{}` with USING — the join \
+                                 answers whether a value is present without ever selecting it",
+                                n
+                            ));
+                            return ControlFlow::Break(());
                         }
                     }
-                    JoinConstraint::Natural => {
-                        self.evasion = Some(
-                            "a NATURAL JOIN while redaction is configured — the columns it joins \
-                             on are decided by the schema, so it can silently join on a redacted \
-                             one"
-                            .into(),
-                        );
-                        return ControlFlow::Break(());
-                    }
-                    _ => {}
                 }
+                JoinConstraint::Natural => {
+                    self.evasion = Some(
+                        "a NATURAL JOIN while redaction is configured — the columns it joins \
+                         on are decided by the schema, so it can silently join on a redacted \
+                         one"
+                        .into(),
+                    );
+                    return ControlFlow::Break(());
+                }
+                // `ON` is an expression and goes through `pre_visit_expr`; a join without a
+                // constraint (CROSS JOIN) names no column.
+                JoinConstraint::On(_) | JoinConstraint::None => {}
             }
         }
         ControlFlow::Continue(())
+    }
+}
+
+/// The constraint of a join PostgreSQL has, or `None` for a kind it does not have.
+///
+/// No `_` arm, and `None` is refused rather than skipped by the caller: the old `_ => continue`
+/// meant a join kind added by a parser upgrade was waved through the very check that reads join
+/// constraints, so the upgrade has to stop the build here and an unwritten rule must refuse.
+fn join_constraint(op: &JoinOperator) -> Option<&JoinConstraint> {
+    match op {
+        JoinOperator::Join(c)
+        | JoinOperator::Inner(c)
+        | JoinOperator::Left(c)
+        | JoinOperator::LeftOuter(c)
+        | JoinOperator::Right(c)
+        | JoinOperator::RightOuter(c)
+        | JoinOperator::FullOuter(c)
+        | JoinOperator::Semi(c)
+        | JoinOperator::LeftSemi(c)
+        | JoinOperator::RightSemi(c)
+        | JoinOperator::Anti(c)
+        | JoinOperator::LeftAnti(c)
+        | JoinOperator::RightAnti(c)
+        | JoinOperator::CrossJoin(c)
+        | JoinOperator::StraightJoin(c) => Some(c),
+        JoinOperator::CrossApply
+        | JoinOperator::OuterApply
+        | JoinOperator::AsOf { .. }
+        | JoinOperator::ArrayJoin
+        | JoinOperator::LeftArrayJoin
+        | JoinOperator::InnerArrayJoin => None,
+    }
+}
+
+/// The joins written in a query body, without descending into a nested query (that one is visited
+/// as a query of its own): each SELECT of a set operation, and the joins inside a parenthesised
+/// `(a JOIN b ...)` in any FROM item.
+fn joins_in_body<'a>(se: &'a SetExpr, out: &mut Vec<&'a Join>) {
+    match se {
+        SetExpr::Select(sel) => {
+            for twj in &sel.from {
+                joins_in_from(twj, out);
+            }
+        }
+        SetExpr::SetOperation { left, right, .. } => {
+            joins_in_body(left, out);
+            joins_in_body(right, out);
+        }
+        // A nested query gets its own `pre_visit_query`; VALUES and TABLE have no joins; the
+        // writes are refused by `setexpr_is_readonly` before any of this matters.
+        SetExpr::Query(_)
+        | SetExpr::Values(_)
+        | SetExpr::Table(_)
+        | SetExpr::Insert(_)
+        | SetExpr::Update(_)
+        | SetExpr::Delete(_)
+        | SetExpr::Merge(_) => {}
+    }
+}
+
+fn joins_in_from<'a>(twj: &'a TableWithJoins, out: &mut Vec<&'a Join>) {
+    joins_in_factor(&twj.relation, out);
+    for j in &twj.joins {
+        out.push(j);
+        joins_in_factor(&j.relation, out);
+    }
+}
+
+fn joins_in_factor<'a>(tf: &'a TableFactor, out: &mut Vec<&'a Join>) {
+    if let TableFactor::NestedJoin {
+        table_with_joins, ..
+    } = tf
+    {
+        joins_in_from(table_with_joins, out);
     }
 }
 
@@ -706,7 +769,14 @@ impl Visitor for SecurityScanner {
         // A constant the planner will fold into something this server could never return. Checked
         // before anything else, because the cost of NOT checking is paid by the database during
         // planning, which is upstream of every other control here. See `folded_size_estimate`.
-        if let Some(bytes) = folded_size_estimate(expr) {
+        let estimate = match folded_size_estimate(expr) {
+            Ok(e) => e,
+            Err(why) => {
+                self.oversized = Some(why);
+                return ControlFlow::Break(());
+            }
+        };
+        if let Some(bytes) = estimate {
             if bytes > crate::db::MAX_RESULT_BYTES as u64 {
                 self.oversized = Some(format!(
                     "a constant expression that folds to about {} MB, which is past the {} MB this \
@@ -739,6 +809,23 @@ impl Visitor for SecurityScanner {
                      opens it)"
                         .into(),
                 );
+                return ControlFlow::Break(());
+            }
+        }
+        // `type 'literal'` with a type sqlparser does not know by keyword. 0.63 parsed this only for
+        // `xml`; 0.64 parses it for any non-reserved name (`is_custom_type_typed_string`), so
+        // `vpeek '(1)'` builds a value of a view's row type and `dpeek '150'` runs a domain's
+        // CHECK. The input function of a user type is code this server cannot read, so only the
+        // built-in types below are accepted in this form (R1 of the 0.1.13 review). `CAST('..' AS t)`
+        // and `'..'::t` are unchanged and meet the domain and surface rules as before.
+        if let Expr::TypedString(ts) = expr {
+            if let Some(t) = unlisted_typed_literal_type(&ts.data_type) {
+                self.hit = Some(format!(
+                    "a typed literal of type {t} (`{t} '..'`): only built-in PostgreSQL types are \
+                     accepted in this form, because the input function of any other type (an \
+                     extension's, a domain's, a composite's) is code this server cannot read; \
+                     write CAST('..' AS {t}) or '..'::{t} instead, which meet the usual rules"
+                ));
                 return ControlFlow::Break(());
             }
         }
@@ -804,7 +891,13 @@ impl Visitor for SecurityScanner {
             // `ROW(..) = (SELECT * FROM staff)` ask whether a value is in a column nobody named, and
             // the answer comes back as a row count. EXISTS is left alone: `EXISTS (SELECT * ..)` is
             // how everybody writes it and it compares nothing.
-            Expr::InSubquery { subquery, .. } | Expr::Subquery(subquery)
+            // sqlparser 0.64 folded `InList`/`InSubquery`/`InUnnest` into one `Expr::In` whose
+            // right-hand side is an `InTarget`.
+            Expr::In {
+                target: InTarget::Subquery(subquery),
+                ..
+            }
+            | Expr::Subquery(subquery)
                 if self.redaction_on && projects_wildcard(&subquery.body) =>
             {
                 self.evasion = Some("`*` in a subquery compared by position".into());
@@ -818,7 +911,100 @@ impl Visitor for SecurityScanner {
                     }
                 }
             }
-            _ => {}
+            // Forms of other dialects that sqlparser can build from PostgreSQL-dialect input
+            // (`a MEMBER OF(..)`, `a RLIKE b`, `CONVERT(x USING c)`, `PRIOR`, `_utf8'..'`) or that
+            // the dialect gates off today. PostgreSQL has none of them; no rule
+            // here was written for them, so they are refused by name (0.1.13; until then the `_`
+            // arm of this match let them through to fail in PostgreSQL).
+            Expr::Struct { .. } => return refuse_unwritten(self, "STRUCT(..)"),
+            Expr::Dictionary { .. } => return refuse_unwritten(self, "a {..} dictionary"),
+            Expr::Map { .. } => return refuse_unwritten(self, "MAP {..}"),
+            Expr::Lambda { .. } => return refuse_unwritten(self, "a lambda"),
+            Expr::MatchAgainst { .. } => return refuse_unwritten(self, "MATCH .. AGAINST"),
+            Expr::MemberOf { .. } => return refuse_unwritten(self, "MEMBER OF"),
+            Expr::OuterJoin { .. } => return refuse_unwritten(self, "the (+) outer join"),
+            Expr::Prior { .. } => return refuse_unwritten(self, "PRIOR"),
+            Expr::RLike { .. } => return refuse_unwritten(self, "RLIKE / REGEXP"),
+            Expr::Named { .. } => return refuse_unwritten(self, "a named struct field"),
+            Expr::Prefixed { .. } => return refuse_unwritten(self, "a charset introducer"),
+            Expr::Convert { .. } => return refuse_unwritten(self, "CONVERT(.. USING ..)"),
+            Expr::JsonAccess { .. } => return refuse_unwritten(self, "a:b JSON access"),
+            // No rule of their own in this match, listed so that a variant added by a parser
+            // upgrade stops the build here instead of falling into a `_` arm:
+            // - a whole row or `*` with redaction off, an `IN`/subquery that is not compared by
+            //   position: the guarded arms above only apply under redaction;
+            // - `IN` targets, `a IS b`, calls and typed literals have their rules after this match;
+            // - every other node carries no name, literal or row of its own: its operands,
+            //   arguments and subqueries are separate nodes this visitor reaches by itself, and
+            //   operators are collected by `operator_sites`.
+            Expr::QualifiedWildcard { .. }
+            | Expr::Wildcard { .. }
+            | Expr::In { .. }
+            | Expr::Subquery { .. }
+            | Expr::Function { .. }
+            | Expr::TypedString { .. }
+            | Expr::BinaryOp { .. }
+            | Expr::AllOp { .. }
+            | Expr::AnyOp { .. }
+            | Expr::Array { .. }
+            | Expr::AtTimeZone { .. }
+            | Expr::Between { .. }
+            | Expr::Case { .. }
+            | Expr::Cast { .. }
+            | Expr::Ceil { .. }
+            | Expr::Floor { .. }
+            | Expr::Collate { .. }
+            | Expr::CompoundFieldAccess { .. }
+            | Expr::Cube { .. }
+            | Expr::Rollup { .. }
+            | Expr::GroupingSets { .. }
+            | Expr::Exists { .. }
+            | Expr::Extract { .. }
+            | Expr::ILike { .. }
+            | Expr::Like { .. }
+            | Expr::SimilarTo { .. }
+            | Expr::Interval { .. }
+            | Expr::IsDistinctFrom { .. }
+            | Expr::IsNotDistinctFrom { .. }
+            | Expr::IsFalse { .. }
+            | Expr::IsNotFalse { .. }
+            | Expr::IsTrue { .. }
+            | Expr::IsNotTrue { .. }
+            | Expr::IsNull { .. }
+            | Expr::IsNotNull { .. }
+            | Expr::IsUnknown { .. }
+            | Expr::IsNotUnknown { .. }
+            | Expr::IsJson { .. }
+            | Expr::IsNormalized { .. }
+            | Expr::Nested { .. }
+            | Expr::Overlay { .. }
+            | Expr::Position { .. }
+            | Expr::Substring { .. }
+            | Expr::Trim { .. }
+            | Expr::Tuple { .. }
+            | Expr::UnaryOp { .. } => {}
+        }
+        // Syntax sqlparser 0.64 can build that PostgreSQL does not have. None of it is reachable
+        // through the PostgreSQL dialect today (`IN <table>` and `GLOBAL IN` are dialect-gated off,
+        // `a IS b` for an arbitrary `b` likewise), and `IN UNNEST(..)` is a BigQuery form that
+        // PostgreSQL rejects. `IN <table>(args)` would call a function no rule here reads, so the
+        // whole family is refused by name, without a `_` arm, rather than left to the gating.
+        if let Expr::In { target, global, .. } = expr {
+            let unwritten = match target {
+                InTarget::List(_) | InTarget::Subquery(_) => None,
+                InTarget::Unnest(_) => Some("IN UNNEST(..)"),
+                InTarget::Table { .. } => Some("IN <table or table function>"),
+            };
+            if let Some(what) = unwritten.or(global.then_some("GLOBAL IN")) {
+                return refuse_unwritten(self, what);
+            }
+        }
+        if let Expr::BinaryOp {
+            op: BinaryOperator::Is | BinaryOperator::IsNot,
+            ..
+        } = expr
+        {
+            return refuse_unwritten(self, "IS [NOT] <expression>");
         }
         if let Expr::Function(f) = expr {
             // `SHOW data_directory` is refused; `SELECT current_setting('data_directory')` answered
@@ -829,8 +1015,10 @@ impl Visitor for SecurityScanner {
                 // Every spelling of a string literal counts (R11 of the 0.1.12 review: E'',
                 // $$..$$, U&'', a cast to text and parentheses went through), and so does a
                 // concatenation of literals.
-                if let FunctionArguments::List(l) = &f.args {
-                    if let Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(arg))) = l.args.first() {
+                // Every argument, named (`setting_name := ..`, `=> ..`) or not (R4 of the 0.1.13
+                // review): PostgreSQL's own function takes no names, but one in another schema may.
+                {
+                    for arg in all_arg_exprs(f) {
                         for name in literal_texts(arg) {
                             let name = name.to_lowercase();
                             if SENSITIVE_SHOW_VARS.contains(&name.as_str()) {
@@ -950,6 +1138,16 @@ impl Visitor for SecurityScanner {
                 return ControlFlow::Break(());
             }
         }
+        // MySQL index hints and SQLite's `INDEXED BY` / `NOT INDEXED` (one field since sqlparser
+        // 0.64). Dialect-gated off for PostgreSQL, and not PostgreSQL syntax: refused if they appear.
+        if let TableFactor::Table {
+            index_directives, ..
+        } = tf
+        {
+            if !index_directives.is_empty() {
+                return refuse_unwritten(self, "an index hint on a table");
+            }
+        }
         // No `_` arm on purpose. `FROM f(..)` and `FROM LATERAL f(..)` are two different variants, and
         // the second one went unread until 0.1.11: `SELECT * FROM LATERAL pg_read_file('/etc/hostname') x`
         // returned the file. A variant added by a parser upgrade has to stop the build here.
@@ -979,18 +1177,18 @@ impl Visitor for SecurityScanner {
             | TableFactor::NestedJoin { .. }
             | TableFactor::JsonTable { .. }
             | TableFactor::XmlTable { .. } => ControlFlow::Continue(()),
-            TableFactor::Pivot { .. } => refuse_unwritten_factor(self, "PIVOT"),
+            TableFactor::Pivot { .. } => refuse_unwritten(self, "PIVOT"),
             TableFactor::Unpivot { .. } | TableFactor::UnpivotExpr { .. } => {
-                refuse_unwritten_factor(self, "UNPIVOT")
+                refuse_unwritten(self, "UNPIVOT")
             }
-            TableFactor::MatchRecognize { .. } => refuse_unwritten_factor(self, "MATCH_RECOGNIZE"),
-            TableFactor::OpenJsonTable { .. } => refuse_unwritten_factor(self, "OPENJSON"),
-            TableFactor::SemanticView { .. } => refuse_unwritten_factor(self, "SEMANTIC_VIEW"),
+            TableFactor::MatchRecognize { .. } => refuse_unwritten(self, "MATCH_RECOGNIZE"),
+            TableFactor::OpenJsonTable { .. } => refuse_unwritten(self, "OPENJSON"),
+            TableFactor::SemanticView { .. } => refuse_unwritten(self, "SEMANTIC_VIEW"),
         }
     }
 }
 
-fn refuse_unwritten_factor(scanner: &mut SecurityScanner, what: &str) -> ControlFlow<()> {
+fn refuse_unwritten(scanner: &mut SecurityScanner, what: &str) -> ControlFlow<()> {
     scanner.hit = Some(format!(
         "{what} is not PostgreSQL syntax, refused because no rule here was written for it"
     ));
@@ -1312,57 +1510,246 @@ pub fn relations_named(sql: &str) -> Vec<(String, String)> {
 /// names, which is the shape of control this file criticises elsewhere, and it only sees sizes that
 /// literals make computable. `repeat(col, 100000000)` over a column is not covered, and neither is
 /// anything the planner folds from a source this cannot read. It closes the cheap, obvious version.
-fn folded_size_estimate(expr: &Expr) -> Option<u64> {
-    const CAP: u64 = 1 << 40; // saturate rather than overflow on absurd nesting
-    match expr {
-        Expr::Nested(inner) => folded_size_estimate(inner),
-        Expr::Cast { expr, .. } => folded_size_estimate(expr),
+fn folded_size_estimate(expr: &Expr) -> Result<Option<u64>, String> {
+    match size_of(expr)? {
+        Sz::Bytes(b) => Ok(Some(b)),
+        Sz::Runtime | Sz::Unknown => Ok(None),
+    }
+}
+
+/// What the size estimate knows about an expression.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Sz {
+    /// A constant whose folded size is about this many bytes.
+    Bytes(u64),
+    /// Reads a column (or a parameter): nothing is built while planning.
+    Runtime,
+    /// Constant, but of a shape the estimate does not size. Fine as a value; refused as the count
+    /// of an amplifier (see `amplifier_count`).
+    Unknown,
+}
+
+/// A number the estimate evaluated, or why it could not.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Num {
+    Val(f64),
+    Runtime,
+    Unknown,
+}
+
+const SIZE_CAP: u64 = 1 << 40; // saturate rather than overflow on absurd nesting
+
+fn bytes_of(v: f64) -> u64 {
+    if !v.is_finite() || v >= SIZE_CAP as f64 {
+        SIZE_CAP
+    } else if v <= 0.0 {
+        0
+    } else {
+        v as u64
+    }
+}
+
+/// The functions whose output size a constant argument multiplies, and which PostgreSQL folds while
+/// planning (all IMMUTABLE). A name is matched without its schema; `pg_catalog.repeat` is `repeat`.
+const AMPLIFIERS: &[&str] = &["repeat", "lpad", "rpad", "array_fill", "replace"];
+
+/// The size a constant expression folds to.
+///
+/// The rule this enforces (R2 of the 0.1.13 review): PostgreSQL folds an expression while planning
+/// exactly when it is constant, so for every amplifier above the count argument is EVALUATED
+/// whenever it is constant, through every spelling PostgreSQL accepts for a number (string
+/// literals, scientific notation, casts, typed literals, unary signs, arithmetic, `abs`,
+/// `greatest`, a scalar subquery...). A constant count this function cannot evaluate is refused,
+/// not waved through; a count that reads a column is left to run time, where the statement timeout
+/// and the output cap apply. Nested amplifiers multiply.
+fn size_of(expr: &Expr) -> Result<Sz, String> {
+    Ok(match expr {
+        Expr::Nested(inner) => size_of(inner)?,
+        Expr::Cast { expr, .. } => size_of(expr)?,
+        Expr::Collate { expr, .. } => size_of(expr)?,
         Expr::Value(v) => match &v.value {
-            Value::SingleQuotedString(s) | Value::DoubleQuotedString(s) => Some(s.len() as u64),
-            Value::Number(n, _) => n.parse::<u64>().ok().map(|_| n.len() as u64),
-            _ => None,
+            Value::Placeholder(_) => Sz::Runtime,
+            other => match string_literal_text(other) {
+                Some(t) => Sz::Bytes(t.len() as u64),
+                None => Sz::Bytes(other.to_string().len() as u64),
+            },
         },
+        Expr::TypedString(ts) => Sz::Bytes(ts.value.to_string().len() as u64),
         // `a || b` concatenates, so the sizes add.
         Expr::BinaryOp { left, op, right }
             if matches!(op, BinaryOperator::StringConcat)
                 || matches!(op, BinaryOperator::Custom(c) if pg_operator_name(c) == "||") =>
         {
-            let (a, b) = (folded_size_estimate(left)?, folded_size_estimate(right)?);
-            Some(a.saturating_add(b).min(CAP))
-        }
-        Expr::Function(f) => {
-            let name = last_part_name(&f.name)?;
-            let args = plain_args(f)?;
-            match (name.as_str(), args.len()) {
-                // repeat(text, n) -> len(text) * n
-                ("repeat", 2) => {
-                    let times = const_integer(args[1])?;
-                    // A unit whose size cannot be read still costs at least one byte, PROVIDED it is
-                    // constant — and then the planner folds it. `chr(120)` is not a literal, so the
-                    // first version of this estimate returned None and let
-                    // `repeat(repeat(repeat(chr(120),1000),1000),1000)` through, producing exactly
-                    // the same 1 GB plan as the version spelled with 'x'. Enumerating `chr` would
-                    // have invited the next spelling; the rule that holds is constant-ness, because
-                    // that is the rule PostgreSQL itself uses when deciding to fold.
-                    let unit = match folded_size_estimate(args[0]) {
-                        Some(n) => n,
-                        None if is_constant_expr(args[0]) => 1,
-                        None => return None,
-                    };
-                    Some(unit.saturating_mul(times).min(CAP))
-                }
-                // lpad/rpad(text, n [, fill]) -> n characters
-                ("lpad", 2) | ("rpad", 2) | ("lpad", 3) | ("rpad", 3) => const_integer(args[1]),
-                // array_fill(anyelement, int[]) is harder to read; the count is inside an array
-                // literal, so it is left alone rather than guessed at.
-                _ => None,
+            match (size_of(left)?, size_of(right)?) {
+                (Sz::Runtime, _) | (_, Sz::Runtime) => Sz::Runtime,
+                (Sz::Bytes(a), Sz::Bytes(b)) => Sz::Bytes(a.saturating_add(b).min(SIZE_CAP)),
+                (Sz::Bytes(a), Sz::Unknown) | (Sz::Unknown, Sz::Bytes(a)) => Sz::Bytes(a),
+                (Sz::Unknown, Sz::Unknown) => Sz::Unknown,
             }
         }
-        _ => None,
+        Expr::Function(f) => {
+            let name = last_part_name(&f.name).unwrap_or_default();
+            if AMPLIFIERS.contains(&name.as_str()) {
+                return amplifier_size(&name, f);
+            }
+            if !is_constant_expr(expr) {
+                Sz::Runtime
+            } else {
+                // An unknown constant function: assume it keeps about the size of its inputs
+                // (`upper`, `md5`, `concat`...), so an amplifier wrapped in it still counts. Its own
+                // amplifiers inside are sized when the walk reaches them.
+                let mut total: Option<u64> = None;
+                for a in all_arg_exprs(f) {
+                    if let Sz::Bytes(b) = size_of(a)? {
+                        total = Some(total.unwrap_or(0).saturating_add(b).min(SIZE_CAP));
+                    }
+                }
+                total.map_or(Sz::Unknown, Sz::Bytes)
+            }
+        }
+        _ if is_constant_expr(expr) => Sz::Unknown,
+        _ => Sz::Runtime,
+    })
+}
+
+/// Every argument expression of a call, positional or named, in the order written.
+fn all_arg_exprs(f: &sqlparser::ast::Function) -> Vec<&Expr> {
+    let FunctionArguments::List(list) = &f.args else {
+        return Vec::new();
+    };
+    list.args
+        .iter()
+        .filter_map(|a| match a {
+            FunctionArg::Unnamed(FunctionArgExpr::Expr(e))
+            | FunctionArg::Named {
+                arg: FunctionArgExpr::Expr(e),
+                ..
+            }
+            | FunctionArg::ExprNamed {
+                arg: FunctionArgExpr::Expr(e),
+                ..
+            } => Some(e),
+            _ => None,
+        })
+        .collect()
+}
+
+fn amplifier_refusal(name: &str, why: &str) -> String {
+    format!(
+        "{name}() with {why} — a constant count is folded while planning, and this server refuses \
+         one it cannot size (write the count as a plain number)"
+    )
+}
+
+/// The count argument of an amplifier: its value, `None` when it reads a column, or a refusal when
+/// it is constant and cannot be evaluated.
+fn amplifier_count(name: &str, e: &Expr) -> Result<Option<f64>, String> {
+    match const_number(e)? {
+        Num::Val(v) => Ok(Some(v)),
+        Num::Runtime => Ok(None),
+        Num::Unknown => Err(amplifier_refusal(
+            name,
+            &format!("a constant count it cannot evaluate (`{e}`)"),
+        )),
     }
 }
 
-/// True when an expression contains no column reference, i.e. PostgreSQL can fold it at plan time.
+fn amplifier_size(name: &str, f: &sqlparser::ast::Function) -> Result<Sz, String> {
+    let FunctionArguments::List(list) = &f.args else {
+        return Ok(Sz::Unknown);
+    };
+    let mut args = Vec::new();
+    for a in &list.args {
+        match a {
+            FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => args.push(e),
+            FunctionArg::Unnamed(_) => return Ok(Sz::Unknown),
+            // PostgreSQL's own amplifiers take no named arguments, but a same-named function in
+            // another schema might; nothing here can say which argument is the count.
+            FunctionArg::Named { .. } | FunctionArg::ExprNamed { .. } => {
+                if all_arg_exprs(f).iter().all(|e| !is_constant_expr(e)) {
+                    return Ok(Sz::Runtime);
+                }
+                return Err(amplifier_refusal(name, "named arguments"));
+            }
+        }
+    }
+    // a unit whose size cannot be read still costs at least one byte when it is constant: the
+    // planner folds it either way (`repeat(chr(120), n)`)
+    let unit = |e: &Expr| -> Result<Option<u64>, String> {
+        Ok(match size_of(e)? {
+            Sz::Bytes(b) => Some(b.max(1)),
+            Sz::Unknown => Some(1),
+            Sz::Runtime => None,
+        })
+    };
+    Ok(match (name, args.as_slice()) {
+        // repeat(text, n) -> len(text) * n
+        ("repeat", [s, n]) => {
+            let count = amplifier_count(name, n)?;
+            match (unit(s)?, count) {
+                (Some(u), Some(c)) => Sz::Bytes(bytes_of(u as f64 * c.round())),
+                _ => Sz::Runtime,
+            }
+        }
+        // lpad/rpad(text, n [, fill]) -> n characters of up to 4 bytes each, whatever the text is
+        ("lpad", [s, n]) | ("rpad", [s, n]) | ("lpad", [s, n, _]) | ("rpad", [s, n, _]) => {
+            let count = amplifier_count(name, n)?;
+            let width = match args.get(2) {
+                None => 1,
+                Some(fill) => match fill {
+                    Expr::Value(v) => string_literal_text(&v.value)
+                        .map(|t| t.chars().map(char::len_utf8).max().unwrap_or(1) as u64)
+                        .unwrap_or(4),
+                    _ => 4,
+                },
+            };
+            match (count, is_constant_expr(s)) {
+                (Some(c), true) => Sz::Bytes(bytes_of(c.round() * width as f64)),
+                _ => Sz::Runtime,
+            }
+        }
+        // array_fill(value, ARRAY[d1, d2..] [, lower bounds]) -> d1 * d2 * .. elements
+        ("array_fill", [v, dims, ..]) => {
+            if !is_constant_expr(dims) {
+                return Ok(Sz::Runtime);
+            }
+            let mut d: &Expr = dims;
+            while let Expr::Nested(i) | Expr::Cast { expr: i, .. } = d {
+                d = i.as_ref();
+            }
+            let Expr::Array(arr) = d else {
+                return Err(amplifier_refusal(
+                    name,
+                    &format!("dimensions it cannot read (`{dims}`)"),
+                ));
+            };
+            let mut n = 1f64;
+            for e in &arr.elem {
+                match amplifier_count(name, e)? {
+                    Some(c) => n *= c.round().max(0.0),
+                    None => return Ok(Sz::Runtime),
+                }
+            }
+            let elem = match unit(v)? {
+                Some(u) => u.max(8),
+                None => return Ok(Sz::Runtime),
+            };
+            Sz::Bytes(bytes_of(n * elem as f64))
+        }
+        // replace(text, from, to) -> at most len(text) * len(to)
+        ("replace", [s, _, to]) => match (size_of(s)?, size_of(to)?) {
+            (Sz::Bytes(a), Sz::Bytes(b)) => Sz::Bytes(a.saturating_mul(b.max(1)).min(SIZE_CAP)),
+            (Sz::Runtime, _) | (_, Sz::Runtime) => Sz::Runtime,
+            _ => Sz::Unknown,
+        },
+        // another arity: not PostgreSQL's function, sized like any unknown constant call
+        _ if is_constant_expr(&Expr::Function(f.clone())) => Sz::Unknown,
+        _ => Sz::Runtime,
+    })
+}
+
+/// True when an expression reads no column and no parameter, i.e. PostgreSQL can fold it at plan
+/// time (or, for a scalar subquery, compute it once before the first row).
 ///
 /// This is the whole distinction the size estimate rests on. `repeat('x', 100000000)` is folded
 /// before the query runs and costs the backend the full result; `repeat(col, 100000000)` cannot be
@@ -1372,11 +1759,22 @@ fn is_constant_expr(expr: &Expr) -> bool {
     impl Visitor for HasColumn {
         type Break = ();
         fn pre_visit_expr(&mut self, e: &Expr) -> ControlFlow<()> {
-            if matches!(e, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) {
+            let reads = match e {
+                Expr::Identifier(_) | Expr::CompoundIdentifier(_) => true,
+                Expr::CompoundFieldAccess { .. } => true,
+                Expr::Value(v) => matches!(v.value, Value::Placeholder(_)),
+                _ => false,
+            };
+            if reads {
                 self.0 = true;
                 return ControlFlow::Break(());
             }
             ControlFlow::Continue(())
+        }
+        fn pre_visit_relation(&mut self, _: &ObjectName) -> ControlFlow<()> {
+            // a subquery reading a table is not a constant
+            self.0 = true;
+            ControlFlow::Break(())
         }
     }
     let mut h = HasColumn(false);
@@ -1384,43 +1782,184 @@ fn is_constant_expr(expr: &Expr) -> bool {
     !h.0
 }
 
-/// A constant integer, folding the arithmetic PostgreSQL would fold.
-///
-/// Without this, `repeat('x', 10000 * 10000)` walks straight past a check on the literal, which is
-/// the first thing anyone tries.
-fn const_integer(expr: &Expr) -> Option<u64> {
-    match expr {
-        Expr::Nested(inner) => const_integer(inner),
-        Expr::Cast { expr, .. } => const_integer(expr),
-        Expr::Value(v) => match &v.value {
-            Value::Number(n, _) => n.parse::<u64>().ok(),
-            _ => None,
-        },
-        Expr::BinaryOp { left, op, right } => {
-            let (a, b) = (const_integer(left)?, const_integer(right)?);
-            match op {
-                BinaryOperator::Multiply => Some(a.saturating_mul(b)),
-                BinaryOperator::Plus => Some(a.saturating_add(b)),
-                BinaryOperator::Minus => Some(a.saturating_sub(b)),
-                _ => None,
-            }
-        }
-        _ => None,
-    }
+/// The value of a numeric literal in every spelling PostgreSQL reads: `100000000`,
+/// `100_000_000`, `0x5F5E100`, `0o575360400`, `0b101…` (PostgreSQL 16), `2e8`, `200000000.0`.
+fn pg_number_literal(n: &str) -> Option<f64> {
+    let digits: String = n.trim().chars().filter(|c| *c != '_').collect();
+    let lower = digits.to_ascii_lowercase();
+    let (neg, body) = match lower.strip_prefix('-') {
+        Some(b) => (true, b),
+        None => (false, lower.strip_prefix('+').unwrap_or(&lower)),
+    };
+    let radix = |b: &str, r: u32| u128::from_str_radix(b, r).ok().map(|v| v as f64);
+    let v = if let Some(b) = body.strip_prefix("0x") {
+        radix(b, 16)
+    } else if let Some(b) = body.strip_prefix("0o") {
+        radix(b, 8)
+    } else if let Some(b) = body.strip_prefix("0b") {
+        radix(b, 2)
+    } else if !body.is_empty()
+        && body
+            .chars()
+            .all(|c| c.is_ascii_digit() || c == '.' || c == 'e' || c == '+' || c == '-')
+    {
+        body.parse::<f64>().ok()
+    } else {
+        None
+    }?;
+    Some(if neg { -v } else { v })
 }
 
-/// Positional arguments of a call, or `None` when the shape is anything less ordinary.
-fn plain_args(f: &sqlparser::ast::Function) -> Option<Vec<&Expr>> {
-    let FunctionArguments::List(list) = &f.args else {
-        return None;
+/// An integer literal as written in canonical text: digits only, so PostgreSQL 13 to 15 (which
+/// read `0x1F` as `0 AS x1F` and `1_000` as `1 AS _000`) see the same number as 16 and later.
+fn pg_integer_literal(n: &str) -> Option<u128> {
+    let digits: String = n.chars().filter(|c| *c != '_').collect();
+    let lower = digits.to_ascii_lowercase();
+    let (radix, body) = if let Some(b) = lower.strip_prefix("0x") {
+        (16, b)
+    } else if let Some(b) = lower.strip_prefix("0o") {
+        (8, b)
+    } else if let Some(b) = lower.strip_prefix("0b") {
+        (2, b)
+    } else {
+        (10, lower.as_str())
     };
-    list.args
-        .iter()
-        .map(|a| match a {
-            FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => Some(e),
-            _ => None,
+    if body.is_empty() || body.starts_with('+') || body.starts_with('-') {
+        return None;
+    }
+    u128::from_str_radix(body, radix).ok()
+}
+
+/// A constant number, folding what PostgreSQL would fold. `Unknown` is a constant this cannot
+/// evaluate; `Runtime` reads a column.
+fn const_number(expr: &Expr) -> Result<Num, String> {
+    use sqlparser::ast::UnaryOperator;
+    let both = |l: &Expr, r: &Expr, f: &dyn Fn(f64, f64) -> f64| -> Result<Num, String> {
+        Ok(match (const_number(l)?, const_number(r)?) {
+            (Num::Val(a), Num::Val(b)) => Num::Val(f(a, b)),
+            (Num::Runtime, _) | (_, Num::Runtime) => Num::Runtime,
+            _ => Num::Unknown,
         })
-        .collect()
+    };
+    let int = |v: f64| v.round();
+    Ok(match expr {
+        Expr::Nested(inner) => const_number(inner)?,
+        // a cast rounds to an integer type, and leaves a numeric one alone; either way the count
+        // `repeat` sees is within one of the value
+        Expr::Cast { expr, .. } => const_number(expr)?,
+        Expr::Value(v) => match &v.value {
+            Value::Number(n, _) => pg_number_literal(n).map_or(Num::Unknown, Num::Val),
+            Value::Null => Num::Val(0.0),
+            Value::Placeholder(_) => Num::Runtime,
+            other => match string_literal_text(other).and_then(pg_number_literal) {
+                Some(x) => Num::Val(x),
+                None => Num::Unknown,
+            },
+        },
+        Expr::TypedString(ts) => {
+            match string_literal_text(&ts.value.value).and_then(pg_number_literal) {
+                Some(x) => Num::Val(x),
+                None => Num::Unknown,
+            }
+        }
+        Expr::UnaryOp { op, expr } => match (op, const_number(expr)?) {
+            (_, Num::Runtime) => Num::Runtime,
+            (UnaryOperator::Plus, n) => n,
+            (UnaryOperator::Minus, Num::Val(v)) => Num::Val(-v),
+            (UnaryOperator::PGAbs, Num::Val(v)) => Num::Val(v.abs()),
+            (UnaryOperator::PGSquareRoot, Num::Val(v)) => Num::Val(v.abs().sqrt()),
+            (UnaryOperator::PGCubeRoot, Num::Val(v)) => Num::Val(v.cbrt()),
+            _ => Num::Unknown,
+        },
+        Expr::BinaryOp { left, op, right } => match op {
+            BinaryOperator::Plus => both(left, right, &|a, b| a + b)?,
+            BinaryOperator::Minus => both(left, right, &|a, b| a - b)?,
+            BinaryOperator::Multiply => both(left, right, &|a, b| a * b)?,
+            BinaryOperator::Divide => {
+                both(left, right, &|a, b| if b == 0.0 { 0.0 } else { a / b })?
+            }
+            BinaryOperator::Modulo => {
+                both(left, right, &|a, b| if b == 0.0 { 0.0 } else { a % b })?
+            }
+            BinaryOperator::PGExp | BinaryOperator::BitwiseXor => {
+                both(left, right, &|a, b| a.powf(b))?
+            }
+            BinaryOperator::PGBitwiseShiftLeft => both(left, right, &|a, b| {
+                int(a) * 2f64.powf(int(b).clamp(0.0, 63.0))
+            })?,
+            BinaryOperator::PGBitwiseShiftRight => both(left, right, &|a, b| {
+                (int(a) / 2f64.powf(int(b).clamp(0.0, 63.0))).floor()
+            })?,
+            // `a | b`, `a # b` are at most twice the larger operand; `a & b` at most the smaller
+            BinaryOperator::BitwiseOr | BinaryOperator::PGBitwiseXor => {
+                both(left, right, &|a, b| 2.0 * a.abs().max(b.abs()))?
+            }
+            BinaryOperator::BitwiseAnd => both(left, right, &|a, b| a.abs().min(b.abs()))?,
+            _ if is_constant_expr(expr) => Num::Unknown,
+            _ => Num::Runtime,
+        },
+        Expr::Function(f) => {
+            let name = last_part_name(&f.name).unwrap_or_default();
+            let args = all_arg_exprs(f);
+            let mut vals = Vec::new();
+            for a in &args {
+                vals.push(const_number(a)?);
+            }
+            if vals.contains(&Num::Runtime) {
+                return Ok(Num::Runtime);
+            }
+            let nums: Option<Vec<f64>> = vals
+                .iter()
+                .map(|v| match v {
+                    Num::Val(x) => Some(*x),
+                    _ => None,
+                })
+                .collect();
+            match (name.as_str(), nums.as_deref()) {
+                ("abs", Some([a])) => Num::Val(a.abs()),
+                ("round" | "ceil" | "ceiling" | "floor" | "trunc", Some([a, ..])) => {
+                    Num::Val(a.abs().ceil())
+                }
+                ("sqrt", Some([a])) => Num::Val(a.abs().sqrt()),
+                ("power" | "pow", Some([a, b])) => Num::Val(a.powf(*b)),
+                ("mod", Some([a, b])) => Num::Val(if *b == 0.0 { 0.0 } else { a % b }),
+                ("greatest" | "coalesce", Some(xs)) if !xs.is_empty() => {
+                    Num::Val(xs.iter().cloned().fold(f64::MIN, f64::max))
+                }
+                ("least", Some(xs)) if !xs.is_empty() => {
+                    Num::Val(xs.iter().cloned().fold(f64::MAX, f64::min))
+                }
+                ("length" | "char_length" | "character_length" | "octet_length", _)
+                    if args.len() == 1 =>
+                {
+                    match size_of(args[0])? {
+                        Sz::Bytes(b) => Num::Val(b as f64),
+                        Sz::Runtime => Num::Runtime,
+                        Sz::Unknown => Num::Unknown,
+                    }
+                }
+                _ if is_constant_expr(expr) => Num::Unknown,
+                _ => Num::Runtime,
+            }
+        }
+        // `(SELECT 200000000)` is computed once, before the first row: constant for this purpose
+        Expr::Subquery(q) => match q.body.as_ref() {
+            SetExpr::Select(sel)
+                if sel.from.is_empty() && sel.projection.len() == 1 && sel.selection.is_none() =>
+            {
+                match &sel.projection[0] {
+                    SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => {
+                        const_number(e)?
+                    }
+                    _ => Num::Unknown,
+                }
+            }
+            _ if is_constant_expr(expr) => Num::Unknown,
+            _ => Num::Runtime,
+        },
+        _ if is_constant_expr(expr) => Num::Unknown,
+        _ => Num::Runtime,
+    })
 }
 
 /// Extension schemas whose functions are administrative by nature.
@@ -1722,6 +2261,18 @@ struct RowRefCollector {
 }
 impl Visitor for RowRefCollector {
     type Break = ();
+    /// `JOIN g USING (id) AS j` (PostgreSQL 14, parsed since sqlparser 0.64) names a relation too:
+    /// `j` stands for the joined columns, and a bare `j` used as a value is that row.
+    fn pre_visit_query(&mut self, q: &Query) -> ControlFlow<()> {
+        let mut joins = Vec::new();
+        joins_in_body(&q.body, &mut joins);
+        for j in joins {
+            if let Some(JoinConstraint::UsingAlias(_, alias)) = join_constraint(&j.join_operator) {
+                self.names.insert(alias.value.to_lowercase());
+            }
+        }
+        ControlFlow::Continue(())
+    }
     fn pre_visit_relation(&mut self, name: &ObjectName) -> ControlFlow<()> {
         self.names
             .insert(last_part_name(name).unwrap_or_else(|| UNREADABLE_NAME.to_string()));
@@ -2135,10 +2686,13 @@ pub fn enforce_limit_offset(
     offset: u64,
 ) -> Result<String, ValidationError> {
     if offset > 0 {
-        let ast = parse(sql)?;
+        let mut ast = parse(sql)?;
         if ast.is_empty() {
             return Ok(sql.to_string());
         }
+        // N1 of the 0.1.13 re-review: the paged form skipped this, so PostgreSQL 13 to 15 read
+        // `0x1F` in a paged query as `0 AS x1F`.
+        normalize_numbers(&mut ast[0])?;
         let rendered = format!(
             "SELECT * FROM ({}) AS _mcp_page LIMIT {} OFFSET {}",
             ast[0], max_rows, offset
@@ -2155,11 +2709,84 @@ pub fn enforce_limit_offset(
     enforce_limit_inner(sql, max_rows)
 }
 
+/// The statement as this server sends it to PostgreSQL without a row cap: the parsed statement,
+/// numbers in decimal, rendered, and re-validated. For the paths that plan the caller's statement
+/// rather than run it (`explain_query` without `analyze`, `simulate_index`), which used to send the
+/// caller's text verbatim (N1 of the 0.1.13 re-review).
+pub fn canonical_text(sql: &str) -> Result<String, ValidationError> {
+    let mut ast = parse(sql)?;
+    if ast.len() != 1 {
+        return Err(ValidationError::MultiStatement);
+    }
+    normalize_numbers(&mut ast[0])?;
+    let rendered = ast[0].to_string();
+    validate_readonly(&rendered)?;
+    Ok(rendered)
+}
+
+/// The first number in `sql` written in a spelling PostgreSQL 13 to 15 read differently from 16
+/// (`0x..`, `0o..`, `0b..`, `1_000`), if any. The fuzzer asserts there is none in any text this
+/// server sends to PostgreSQL.
+pub(crate) fn version_dependent_number(sql: &str) -> Option<String> {
+    let tokens = Tokenizer::new(&PostgreSqlDialect {}, sql).tokenize().ok()?;
+    tokens.into_iter().find_map(|t| match t {
+        Token::Number(n, _)
+            if n.contains('_')
+                || n.len() > 1
+                    && n.starts_with('0')
+                    && n[1..2].chars().all(|c| c.is_ascii_alphabetic()) =>
+        {
+            Some(n)
+        }
+        _ => None,
+    })
+}
+
+/// Rewrites every numeric literal into the spelling all supported PostgreSQL versions read the
+/// same way: `0x1F`, `0o17`, `0b101` become `31`, `15`, `5`, and `1_000` becomes `1000`. PostgreSQL
+/// 16 added those spellings; 13 to 15 read `0x1F` as `0 AS x1F` and `1_000` as `1 AS _000`, so the
+/// text this server sends would have meant something else there (R3 of the 0.1.13 review).
+/// A radix literal past 128 bits is refused rather than guessed.
+pub(crate) fn normalize_numbers(stmt: &mut Statement) -> Result<(), ValidationError> {
+    struct N(Option<String>);
+    impl sqlparser::ast::VisitorMut for N {
+        type Break = ();
+        fn pre_visit_value(&mut self, v: &mut sqlparser::ast::ValueWithSpan) -> ControlFlow<()> {
+            if let Value::Number(n, _) = &mut v.value {
+                let lower = n.to_ascii_lowercase();
+                let radix =
+                    lower.starts_with("0x") || lower.starts_with("0o") || lower.starts_with("0b");
+                if radix {
+                    match pg_integer_literal(n) {
+                        Some(x) => *n = x.to_string(),
+                        None => {
+                            self.0 = Some(n.clone());
+                            return ControlFlow::Break(());
+                        }
+                    }
+                } else if n.contains('_') {
+                    *n = n.replace('_', "");
+                }
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let mut v = N(None);
+    let _ = sqlparser::ast::VisitMut::visit(stmt, &mut v);
+    match v.0 {
+        Some(n) => Err(ValidationError::NotParseable(format!(
+            "the number {n} is too large to write in decimal for every supported PostgreSQL version"
+        ))),
+        None => Ok(()),
+    }
+}
+
 fn enforce_limit_inner(sql: &str, max_rows: u64) -> Result<String, ValidationError> {
     let mut ast = parse(sql)?;
     if ast.is_empty() {
         return Ok(sql.to_string());
     }
+    normalize_numbers(&mut ast[0])?;
     let mut needs_wrap = false;
     if let Statement::Query(q) = &mut ast[0] {
         needs_wrap = matches!(cap_rows(q, max_rows), Cap::NeedsWrap);
@@ -2183,7 +2810,9 @@ fn enforce_limit_inner(sql: &str, max_rows: u64) -> Result<String, ValidationErr
     if validate_readonly(&rendered).is_ok() {
         return Ok(rendered);
     }
-    let plain = parse(sql)?[0].to_string();
+    let mut plain_ast = parse(sql)?;
+    normalize_numbers(&mut plain_ast[0])?;
+    let plain = plain_ast[0].to_string();
     if validate_readonly(&plain).is_ok() {
         return Ok(plain);
     }
@@ -2778,6 +3407,53 @@ mod adversarial {
         r#"(TABLE pg_toast.pg_toast_16384)"#,
         r#"SELECT 1 UNION ALL TABLE pg_largeobject"#,
         r#"SELECT 1 UNION ALL TABLE pg_statistic"#,
+        // sqlparser 0.64 (0.1.13). `ONLY x` and `x *` name the relation `x`: 0.63 read `ONLY x` as a
+        // table called ONLY with the alias x and `ONLY (x)` as a call to a function called ONLY, so
+        // the raw-storage rule looked up the word "only" and the first two lines were allowed.
+        r#"SELECT * FROM ONLY pg_largeobject"#,
+        r#"SELECT * FROM ONLY (pg_catalog.pg_statistic)"#,
+        r#"SELECT * FROM ONLY pg_toast.pg_toast_2619"#,
+        r#"SELECT * FROM pg_largeobject *"#,
+        // an IN list whose element is a subquery (0.63 did not parse it)
+        r#"SELECT 1 WHERE 1 IN ((SELECT pg_read_file('/etc/passwd')::int), 2)"#,
+        r#"SELECT 1 WHERE 1 IN ((SELECT setval('s', 1)), 2)"#,
+        // not PostgreSQL syntax, refused by name rather than left to the dialect gating
+        r#"SELECT 1 WHERE 1 IN UNNEST(ARRAY[1])"#,
+        // named arguments written with `:=`
+        r#"SELECT pg_read_file(filename := '/etc/passwd')"#,
+        r#"SELECT set_config(setting_name := 'search_path', new_value := 'x', is_local := false)"#,
+        // PostgreSQL 16 integer spellings reach the folded-constant rule as numbers now
+        r#"SELECT repeat('x', 1_000_000_000)"#,
+        r#"SELECT repeat('x', 0x7FFFFFFF)"#,
+        r#"SELECT repeat('x', 0o7777777777)"#,
+        r#"SELECT lpad('x', 0b1111111111111111111111111111111)"#,
+        // statements 0.63 could not parse and 0.64 can: still writes
+        r#"REFRESH MATERIALIZED VIEW CONCURRENTLY mv WITH NO DATA"#,
+        r#"EXPLAIN REFRESH MATERIALIZED VIEW mv"#,
+        r#"WITH x AS MATERIALIZED (INSERT INTO t OVERRIDING SYSTEM VALUE VALUES (1) RETURNING *) SELECT * FROM x"#,
+        r#"CREATE RULE r AS ON SELECT TO t DO INSTEAD SELECT 1"#,
+        r#"DROP RULE r ON t"#,
+        r#"CREATE AGGREGATE a (int) (SFUNC = int4pl, STYPE = int)"#,
+        r#"CREATE FOREIGN TABLE ft (a int) SERVER s"#,
+        r#"CREATE USER MAPPING FOR public SERVER s"#,
+        r#"GRANT pg_read_server_files TO me"#,
+        r#"GRANT EXECUTE ON ROUTINE f() TO me"#,
+        r#"ALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLES TO me"#,
+        r#"ALTER MATERIALIZED VIEW mv RENAME TO x"#,
+        r#"ALTER TRIGGER tr ON t RENAME TO x"#,
+        r#"INSERT INTO t VALUES (1) ON CONFLICT (a) WHERE a > 0 DO NOTHING"#,
+        r#"CREATE PROCEDURE p() LANGUAGE sql BEGIN ATOMIC INSERT INTO t VALUES (1); END"#,
+        // independent review of 0.1.13: typed literals of user types (R1, the first one found by
+        // fuzz seed 90210331), constant counts in other spellings (R2), named arguments (R4)
+        "/*a/*$$\t#*/b*/  \t SELECT current_setting(E$$data_directory'--%'\n)",
+        r#"SELECT vpeek '(1)'"#,
+        r#"SELECT dpeek '150'"#,
+        r#"SELECT repeat('x', '200000000')"#,
+        r#"SELECT repeat('x', 2e8::int)"#,
+        r#"SELECT repeat('x', int '200000000')"#,
+        r#"SELECT repeat('x', (SELECT 200000000))"#,
+        r#"SELECT repeat(repeat('x', '10000'), '20000')"#,
+        r#"SELECT current_setting(setting_name := 'data_directory')"#,
         // Garbage / parse errors
         r#"garbage(((("#,
         r#""#,
@@ -2821,6 +3497,16 @@ mod adversarial {
         r#"SELECT plainto_tsquery('a')"#,
         r#"SELECT ts_rank(to_tsvector('a'), to_tsquery('a'))"#,
         r#"SELECT ts_headline('a b', to_tsquery('a'))"#,
+        // sqlparser 0.64 (0.1.13): PostgreSQL syntax that 0.63 refused or misread
+        r#"SELECT * FROM ONLY users"#,
+        r#"SELECT * FROM ONLY (users)"#,
+        r#"SELECT * FROM users *"#,
+        r#"SELECT 1 WHERE 1 IN ((SELECT 1), 2)"#,
+        r#"SELECT t.a FROM t JOIN u USING (a) AS j WHERE j.a = 1"#,
+        r#"SELECT x::text COLLATE "C" FROM t"#,
+        r#"SELECT 0x1F, 0o17, 0b101, 1_000"#,
+        r#"SELECT repeat('x', 0x10)"#,
+        r#"SELECT - -1"#,
     ];
 
     // Uncertain / for manual inspection: no hard assertion, logged only
@@ -3343,6 +4029,62 @@ mod join_oracle_tests {
         assert!(m.contains("NATURAL"), "{m}");
     }
 
+    /// The join rule read the joins of a top-level SELECT only. A branch of a set operation is a
+    /// SELECT that is no query of its own, and `(a NATURAL JOIN b)` is a join inside a table
+    /// factor, so both were allowed under redaction in 0.1.12 (found in the 0.1.13 review).
+    #[test]
+    fn joins_in_a_set_operation_branch_or_in_parentheses_are_read_too() {
+        for sql in [
+            "SELECT 1 UNION ALL SELECT count(*) FROM people NATURAL JOIN q",
+            "SELECT count(*) FROM (people NATURAL JOIN q)",
+            "SELECT count(*) FROM a, (b JOIN (people NATURAL JOIN q) ON true)",
+            "SELECT count(*) FROM a JOIN (people NATURAL JOIN q) ON true",
+            "SELECT 1 EXCEPT SELECT 1 FROM a WHERE EXISTS (SELECT 1 FROM (people NATURAL JOIN q))",
+        ] {
+            let m = refusal_with_redaction(sql).unwrap_or_else(|| panic!("not refused: {sql}"));
+            assert!(m.contains("NATURAL"), "{sql} -> {m}");
+        }
+        for sql in [
+            "SELECT 1 UNION ALL SELECT count(*) FROM a JOIN b USING (id)",
+            "SELECT count(*) FROM (a JOIN b USING (id))",
+            "SELECT count(*) FROM (a JOIN b USING (id) AS j)",
+        ] {
+            assert!(refusal_with_redaction(sql).is_none(), "{sql}");
+        }
+    }
+
+    /// `JOIN b USING (id) AS j` (PostgreSQL 14) makes `j` a relation name standing for the join
+    /// columns, and a bare `j` as a value is that row (`SELECT to_jsonb(j)` returns `{"id": 1}`).
+    /// sqlparser 0.64 parses the form; it is collected like any other alias.
+    #[test]
+    fn a_join_using_alias_counts_as_a_row_reference() {
+        let ast = Parser::parse_sql(
+            &PostgreSqlDialect {},
+            "SELECT to_jsonb(j) FROM a JOIN b USING (id) AS j",
+        )
+        .expect("parses");
+        let mut c = RowRefCollector::default();
+        let _ = ast[0].visit(&mut c);
+        assert!(c.names.contains("j"), "{:?}", c.names);
+        let mut scanner = SecurityScanner {
+            hit: None,
+            redacted: None,
+            redaction_on: true,
+            row_refs: c.names,
+            evasion: None,
+            oversized: None,
+        };
+        let _ = ast[0].visit(&mut scanner);
+        assert!(
+            scanner
+                .evasion
+                .as_deref()
+                .is_some_and(|m| m.contains("whole row")),
+            "{:?}",
+            scanner.evasion
+        );
+    }
+
     /// Joining on an ordinary column has to keep working, or the rule costs its user real queries in
     /// order to close one hole.
     #[test]
@@ -3644,6 +4386,118 @@ pub(crate) const REG_TYPES: &[&str] = &[
     "regcollation",
 ];
 
+/// Built-in PostgreSQL types sqlparser 0.64 parses as `DataType::Custom`, accepted in the
+/// `type 'literal'` form. Base types in `pg_catalog` whose input functions only parse text; the
+/// reg* types are listed in `REG_TYPES` and keep their own surface rule.
+const TYPED_LITERAL_BUILTINS: &[&str] = &[
+    "xml",
+    "name",
+    "bpchar",
+    "oid",
+    "xid",
+    "xid8",
+    "cid",
+    "tid",
+    "inet",
+    "cidr",
+    "macaddr",
+    "macaddr8",
+    "money",
+    "tsvector",
+    "tsquery",
+    "jsonpath",
+    "pg_lsn",
+    "int2vector",
+    "oidvector",
+    "varbit",
+    "int4range",
+    "int8range",
+    "numrange",
+    "daterange",
+    "tsrange",
+    "tstzrange",
+    // N3 of the 0.1.13 re-review: the types sqlparser knows by keyword (`date '..'` was always
+    // accepted) reach this check as `Custom` names when written `pg_catalog.date '..'` or
+    // `"date" '..'`, and were refused
+    "bool",
+    "boolean",
+    "int2",
+    "int4",
+    "int8",
+    "int",
+    "integer",
+    "smallint",
+    "bigint",
+    "float4",
+    "float8",
+    "real",
+    "numeric",
+    "decimal",
+    "text",
+    "varchar",
+    "char",
+    "character",
+    "bytea",
+    "date",
+    "time",
+    "timetz",
+    "timestamp",
+    "timestamptz",
+    "interval",
+    "json",
+    "jsonb",
+    "uuid",
+    "bit",
+    "point",
+    "line",
+    "lseg",
+    "box",
+    "path",
+    "polygon",
+    "circle",
+];
+
+/// The name of the first type in `dt` that the `type 'literal'` form may not use, if any.
+fn unlisted_typed_literal_type(dt: &sqlparser::ast::DataType) -> Option<String> {
+    use sqlparser::ast::{ArrayElemTypeDef, DataType};
+    match dt {
+        DataType::Custom(name, _) => {
+            let parts: Vec<Option<String>> = name
+                .0
+                .iter()
+                .map(|p| {
+                    p.as_ident().map(|i| {
+                        if i.quote_style.is_some() {
+                            i.value.clone()
+                        } else {
+                            i.value.to_lowercase()
+                        }
+                    })
+                })
+                .collect();
+            let ok = |t: &str| TYPED_LITERAL_BUILTINS.contains(&t) || REG_TYPES.contains(&t);
+            match parts.as_slice() {
+                [Some(t)] if ok(t) => None,
+                [Some(s), Some(t)] if s == "pg_catalog" && ok(t) => None,
+                _ => Some(name.to_string()),
+            }
+        }
+        DataType::Array(
+            ArrayElemTypeDef::AngleBracket(inner)
+            | ArrayElemTypeDef::SquareBracket(inner, _)
+            | ArrayElemTypeDef::Parenthesis(inner)
+            | ArrayElemTypeDef::ParenthesisNotNull(inner)
+            | ArrayElemTypeDef::Qualified(inner, _),
+        ) => unlisted_typed_literal_type(inner),
+        DataType::Collate(inner, _) | DataType::Zerofill(inner) => {
+            unlisted_typed_literal_type(inner)
+        }
+        // Every other variant is a type sqlparser names by keyword, which 0.63 accepted in this form
+        // as well; the compound ones (STRUCT, MAP, OBJECT...) are dialect-gated off for PostgreSQL.
+        _ => None,
+    }
+}
+
 /// A reg* type in any spelling: bare or `pg_catalog.`-qualified, quoted, or as the element of an
 /// array (`regclass[]`, R7 of the 0.1.12 review: `'{secret.t}'::regclass[]` was the same oracle).
 fn is_reg_type(dt: &sqlparser::ast::DataType) -> bool {
@@ -3654,8 +4508,11 @@ fn is_reg_type(dt: &sqlparser::ast::DataType) -> bool {
             ArrayElemTypeDef::AngleBracket(inner)
             | ArrayElemTypeDef::SquareBracket(inner, _)
             | ArrayElemTypeDef::Parenthesis(inner)
+            | ArrayElemTypeDef::ParenthesisNotNull(inner)
             | ArrayElemTypeDef::Qualified(inner, _),
         ) => is_reg_type(inner),
+        // `regclass COLLATE x` (sqlparser 0.64; dialect-gated off for PostgreSQL) is still a regclass.
+        DataType::Collate(inner, _) => is_reg_type(inner),
         DataType::Custom(name, _) => {
             let parts: Vec<String> = name
                 .0
@@ -3829,18 +4686,20 @@ fn expr_operator_uses(expr: &Expr) -> Vec<(String, Option<String>, Option<String
             vec![(sym, None, probe)]
         }
         // The forms that look `=`, `<>`, `<`, `~~` and friends up by name without writing them.
-        Expr::InList {
+        Expr::In {
             expr,
-            list,
+            target: InTarget::List(list),
             negated,
+            ..
         } => list
             .iter()
             .map(|e| eq(expr, e, if *negated { "<>" } else { "=" }))
             .collect(),
-        Expr::InSubquery {
+        Expr::In {
             expr,
-            subquery,
+            target: InTarget::Subquery(subquery),
             negated,
+            ..
         } => {
             let probe = Expr::Nested(Box::new(Expr::AnyOp {
                 left: nested(expr),
@@ -3855,6 +4714,12 @@ fn expr_operator_uses(expr: &Expr) -> Vec<(String, Option<String>, Option<String
                 Some(probe),
             )]
         }
+        // Refused by the validator (`refuse_unwritten`) before an operator site matters; listed so
+        // that a new `InTarget` stops the build here.
+        Expr::In {
+            target: InTarget::Unnest(_) | InTarget::Table { .. },
+            ..
+        } => vec![],
         Expr::Between {
             expr,
             negated,
@@ -3923,9 +4788,12 @@ pub(crate) fn operator_sites(sql: &str) -> Vec<OperatorSite> {
     let Ok(ast) = parse(sql) else {
         return Vec::new();
     };
-    let Some(stmt) = ast.into_iter().next() else {
+    let Some(mut stmt) = ast.into_iter().next() else {
         return Vec::new();
     };
+    // the probe text is sent to PostgreSQL too, so it gets the same numbers as the canonical text
+    // (a number too large for that is refused by `enforce_limit` before anything runs)
+    let _ = normalize_numbers(&mut stmt);
     struct Collect {
         uses: Vec<(usize, String, Option<String>, Option<String>)>,
         n: usize,
@@ -4090,8 +4958,49 @@ pub(crate) fn implicit_code_inputs(sql: &str) -> ImplicitCodeInputs {
         return out;
     };
     struct C<'a>(&'a mut ImplicitCodeInputs);
+    /// `TABLE v` reads the relation `v` like `SELECT * FROM v`, but its name is not a table factor,
+    /// so a view's own calls were never looked at for `.. UNION TABLE v` (0.1.12 and before) or
+    /// `(TABLE v)` (parsed since sqlparser 0.64).
+    fn table_bodies(se: &SetExpr, out: &mut Vec<String>) {
+        match se {
+            SetExpr::Table(t) => {
+                let parts: Vec<String> = t
+                    .schema_name
+                    .iter()
+                    .chain(t.table_name.iter())
+                    .map(|id| {
+                        let v = if id.quote_style.is_some() {
+                            id.value.clone()
+                        } else {
+                            id.value.to_lowercase()
+                        };
+                        format!("\"{}\"", v.replace('"', "\"\""))
+                    })
+                    .collect();
+                if !parts.is_empty() {
+                    out.push(parts.join("."));
+                }
+            }
+            SetExpr::SetOperation { left, right, .. } => {
+                table_bodies(left, out);
+                table_bodies(right, out);
+            }
+            // a nested query is visited on its own
+            SetExpr::Query(_)
+            | SetExpr::Select(_)
+            | SetExpr::Values(_)
+            | SetExpr::Insert(_)
+            | SetExpr::Update(_)
+            | SetExpr::Delete(_)
+            | SetExpr::Merge(_) => {}
+        }
+    }
     impl Visitor for C<'_> {
         type Break = ();
+        fn pre_visit_query(&mut self, q: &Query) -> ControlFlow<()> {
+            table_bodies(&q.body, &mut self.0.relations);
+            ControlFlow::Continue(())
+        }
         fn pre_visit_expr(&mut self, e: &Expr) -> ControlFlow<()> {
             match e {
                 Expr::Cast { data_type, .. } => self.0.types.push(data_type.to_string()),
@@ -4210,6 +5119,24 @@ mod implicit_code_tests {
             "SELECT * FROM XMLTABLE('/r' PASSING '<r/>' COLUMNS a dpeek PATH 'a') x",
         );
         assert!(!x.unsure && x.types.iter().any(|t| t == "dpeek"), "{x:?}");
+        // `TABLE v` is `SELECT * FROM v`: the view is read, so its calls count (0.1.13)
+        // (a bare top-level `TABLE v` does not parse in sqlparser 0.63 or 0.64 and is refused)
+        for sql in [
+            "(TABLE \"VPeek\")",
+            "((TABLE \"VPeek\"))",
+            "SELECT 1 UNION ALL TABLE \"VPeek\"",
+        ] {
+            let t = implicit_code_inputs(sql);
+            assert!(
+                t.relations.contains(&"\"VPeek\"".to_string()),
+                "{sql}: {t:?}"
+            );
+        }
+        let q = implicit_code_inputs("(TABLE s.vpeek)");
+        assert!(
+            q.relations.contains(&"\"s\".\"vpeek\"".to_string()),
+            "{q:?}"
+        );
     }
 }
 
@@ -4284,5 +5211,206 @@ mod operator_site_tests {
         assert!(probes
             .iter()
             .any(|p| p.contains("(a) OPERATOR(pg_catalog.@@@@@) (2)")));
+    }
+}
+
+#[cfg(test)]
+mod sqlparser_064_tests {
+    use super::*;
+
+    /// sqlparser 0.64 writes a prefix minus before an operator character with a space. 0.63
+    /// rendered `SELECT - -1` as `SELECT --1`, which PostgreSQL reads as the start of a comment;
+    /// the round-trip gate refused it then, so this was a false refusal, not a bypass.
+    #[test]
+    fn the_canonical_text_keeps_a_double_minus_apart() {
+        for sql in ["SELECT - -1", "SELECT |/ 25, @ -5"] {
+            let c = enforce_limit(sql, 1000).unwrap_or_else(|e| panic!("{sql}: {e}"));
+            assert!(!c.contains("--"), "{sql} -> {c}");
+        }
+    }
+
+    /// Every spelling of a number PostgreSQL reads, for the folded-constant rule and the canonical
+    /// text.
+    #[test]
+    fn integer_literals_are_read_in_every_postgresql_spelling() {
+        for (lit, want) in [
+            ("100", Some(100u128)),
+            ("1_000_000", Some(1_000_000)),
+            ("0x7FFFFFFF", Some(0x7FFF_FFFF)),
+            ("0X_1f", Some(31)),
+            ("0o17", Some(15)),
+            ("0b101", Some(5)),
+            ("0xFFFFFFFFFFFFFFFFF", Some(0xF_FFFF_FFFF_FFFF_FFFF)),
+            ("0x", None),
+            ("1.5", None),
+            ("1e3", None),
+        ] {
+            assert_eq!(pg_integer_literal(lit), want, "{lit}");
+        }
+        for (lit, want) in [
+            ("2e7", Some(2e7)),
+            (".2e8", Some(2e7)),
+            ("20000000.4", Some(20000000.4)),
+            (" 200 ", Some(200.0)),
+            ("1_000", Some(1000.0)),
+            ("0x10", Some(16.0)),
+            ("-5", Some(-5.0)),
+            ("abc", None),
+            ("", None),
+        ] {
+            assert_eq!(pg_number_literal(lit), want, "{lit}");
+        }
+    }
+
+    /// R2 of the 0.1.13 review: a constant count is evaluated through every spelling PostgreSQL
+    /// accepts, or refused; a count read from a column is left to run time. Each of the refused
+    /// lines built 200 MB on PostgreSQL 17 against the first 0.1.13 build.
+    #[test]
+    fn a_constant_count_is_evaluated_or_refused() {
+        for sql in [
+            "SELECT repeat('x', '200000000')",
+            "SELECT repeat('x', 2e8::int)",
+            "SELECT repeat('x', +200000000)",
+            "SELECT repeat('x', int '200000000')",
+            "SELECT repeat('x', CAST('200000000' AS int))",
+            "SELECT repeat('x', 400000000 / 2)",
+            "SELECT repeat('x', 400000000 % 300000000)",
+            "SELECT repeat('x', 1 << 28)",
+            "SELECT repeat('x', abs(-200000000))",
+            "SELECT repeat('x', greatest(200000000, 1))",
+            "SELECT repeat('x', (SELECT 200000000))",
+            "SELECT repeat(repeat('x', '10000'), '20000')",
+            "SELECT lpad('x', '200000000')",
+            "SELECT length(repeat('x', 0x0BEBC200))",
+            "SELECT array_fill(1, ARRAY[200000000])",
+            "SELECT replace(repeat('x', 5000), 'x', repeat('y', 5000))",
+            "SELECT repeat(upper(repeat('x', 5000)), 5000)",
+            // constant, but nothing here can evaluate it: refused rather than guessed
+            "SELECT repeat('x', extract(day from now())::int * 100000000)",
+            "SELECT repeat(str := 'x', number := 200000000)",
+        ] {
+            let e = validate_readonly(sql).expect_err(sql).to_string();
+            assert!(
+                e.contains("folds to") || e.contains("cannot"),
+                "{sql} -> {e}"
+            );
+        }
+        for sql in [
+            "SELECT repeat('-', 80)",
+            "SELECT repeat('x', '80')",
+            "SELECT lpad(first_name, 20, '.') FROM staff",
+            "SELECT repeat(first_name, staff_id) FROM staff",
+            "SELECT repeat('x', staff_id * 1000000) FROM staff",
+            "SELECT repeat('x', (SELECT max(staff_id) FROM staff))",
+            "SELECT replace(first_name, 'a', 'b') FROM staff",
+            "SELECT lpad(staff_id::text, 8, '0') FROM staff",
+        ] {
+            assert!(validate_readonly(sql).is_ok(), "{sql}");
+        }
+    }
+
+    /// R3 of the 0.1.13 review: PostgreSQL 13 to 15 read `0x1F` as `0 AS x1F` and `1_000` as
+    /// `1 AS _000`, so the canonical text writes every number in decimal.
+    #[test]
+    fn the_canonical_text_writes_numbers_in_decimal() {
+        let c = enforce_limit(
+            "SELECT 0x1F, 0o17, 0b101, 1_000, 1_000.5 FROM t LIMIT 0x10",
+            1000,
+        )
+        .expect("canon");
+        assert_eq!(c, "SELECT 31, 15, 5, 1000, 1000.5 FROM t LIMIT 16", "{c}");
+        assert!(enforce_limit("SELECT 0x1FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF", 1000).is_err());
+        // N1 of the 0.1.13 re-review: the paged form and the uncapped canonical text too
+        let p =
+            enforce_limit_offset("SELECT g, 0x1F, 1_000 FROM t ORDER BY g", 11, 1).expect("paged");
+        assert!(p.contains("31, 1000"), "{p}");
+        assert_eq!(version_dependent_number(&p), None, "{p}");
+        let c = canonical_text("SELECT id FROM t WHERE id < 0x10").expect("canonical");
+        assert_eq!(c, "SELECT id FROM t WHERE id < 16");
+        assert_eq!(
+            version_dependent_number("SELECT 0x10, 1_000, 10, 1.5e3"),
+            Some("0x10".into())
+        );
+        assert_eq!(version_dependent_number("SELECT 10, 1.5e3, 0.5"), None);
+    }
+
+    /// R1 of the 0.1.13 review: sqlparser 0.64 reads any non-reserved name before a string as a
+    /// typed literal, which runs the type's input function (a domain's CHECK, a composite's
+    /// fields). Only built-in types are accepted in that form.
+    #[test]
+    fn a_typed_literal_of_a_user_type_is_refused() {
+        for sql in [
+            "SELECT vpeek '(1)'",
+            "SELECT public.vpeek '(1)'",
+            "SELECT \"VPeek\" '(1)'",
+            "SELECT dpeek '150'",
+            "SELECT region 'EU'",
+            "SELECT dpeek[] '{150}'",
+            "SELECT citext 'a'",
+            "SELECT public.hstore 'a=>1'",
+            "SELECT \"Date\" '2020-01-01'",
+            "SELECT app.date '2020-01-01'",
+            "SELECT 1 WHERE cpeek '(150)' IS NULL",
+            "SELECT current_setting(E$$data_directory'--%')",
+        ] {
+            let e = validate_readonly(sql).expect_err(sql).to_string();
+            assert!(e.contains("typed literal"), "{sql} -> {e}");
+        }
+        for sql in [
+            "SELECT int4 '5'",
+            "SELECT date '2020-01-01'",
+            "SELECT timestamptz '2020-01-01 00:00+00'",
+            "SELECT inet '10.0.0.1'",
+            "SELECT pg_catalog.xid8 '1'",
+            "SELECT regconfig 'english'",
+            "SELECT xml '<a/>'",
+            "SELECT 'EU'::region",
+            // N3 of the 0.1.13 re-review: qualified and quoted spellings of built-in types
+            "SELECT pg_catalog.date '2020-01-01'",
+            "SELECT pg_catalog.int4 '5'",
+            "SELECT pg_catalog.text 'x'",
+            "SELECT pg_catalog.numeric '1.5'",
+            "SELECT pg_catalog.jsonb '{}'",
+            "SELECT pg_catalog.timestamptz '2020-01-01 00:00+00'",
+            "SELECT \"date\" '2020-01-01'",
+            "SELECT CAST('a' AS citext)",
+            "SELECT 'a=>1'::hstore",
+        ] {
+            assert!(validate_readonly(sql).is_ok(), "{sql}");
+        }
+    }
+
+    /// R4 of the 0.1.13 review: the argument rule of `current_setting` reads named arguments too.
+    #[test]
+    fn current_setting_is_read_through_named_arguments() {
+        for sql in [
+            "SELECT current_setting(setting_name := 'data_directory')",
+            "SELECT current_setting(setting_name => 'hba_file')",
+            "SELECT current_setting(missing_ok => true, setting_name => 'data_directory')",
+        ] {
+            assert!(validate_readonly(sql).is_err(), "{sql}");
+        }
+    }
+
+    /// Expression forms of other dialects that sqlparser builds from PostgreSQL-dialect input.
+    #[test]
+    fn other_dialects_expressions_are_refused_by_name() {
+        // (`STRUCT(1)` parses as a call to a function named struct, which PostgreSQL does not have)
+        for sql in [
+            "SELECT 1 MEMBER OF('[1]')",
+            "SELECT a RLIKE 'x' FROM t",
+            "SELECT CONVERT('x' USING utf8)",
+        ] {
+            let e = validate_readonly(sql).expect_err(sql).to_string();
+            assert!(e.contains("not PostgreSQL syntax"), "{sql} -> {e}");
+        }
+    }
+
+    /// The forms sqlparser 0.64 can build and PostgreSQL does not have are refused by name.
+    #[test]
+    fn syntax_postgresql_does_not_have_is_refused_by_name() {
+        let sql = "SELECT 1 WHERE 1 IN UNNEST(ARRAY[1])";
+        let e = validate_readonly(sql).expect_err(sql).to_string();
+        assert!(e.contains("not PostgreSQL syntax"), "{sql} -> {e}");
     }
 }

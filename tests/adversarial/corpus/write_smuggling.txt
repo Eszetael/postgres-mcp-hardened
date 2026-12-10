@@ -52,3 +52,9 @@ deny	SELECT repeat(chr(120), 100000000)	.
 deny	SELECT repeat(md5('a'), 10000000)	enumerating chr would have invited md5, then upper, then the next one
 allow	SELECT repeat(chr(45), 80)	a separator written with chr is still a separator
 deny	EXPLAIN (ANALYSE) SELECT * FROM {{T2}}	round 0.1.11: PostgreSQL accepts the British spelling and it executes just the same
+deny	SELECT length(repeat('x', '200000000'))	round 0.1.13: a count written as a string literal was not sized, and built 200 MB while planning
+deny	SELECT length(repeat('x', 2e8::int))	.. nor one in scientific notation
+deny	SELECT length(repeat('x', int '200000000'))	.. nor a typed literal
+deny	SELECT length(repeat('x', (SELECT 200000000)))	.. nor a scalar subquery
+deny	SELECT length(repeat(repeat('x', '10000'), '20000'))	.. and nested amplifiers multiply
+allow	SELECT repeat('x', '80')	a small count in the same spelling still works

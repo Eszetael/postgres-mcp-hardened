@@ -92,6 +92,12 @@ for sql in "DROP TABLE orders" "INSERT INTO orders VALUES (9,1,1)" "UPDATE order
 done
 r=$(tool query '{"sql":"SELECT count(*) AS n FROM orders"}' | body)
 [ "$(echo "$r" | grep -c '"n":2')" = 1 ] && ok "ordinary read works" || no "ordinary read" "$r"
+# N1 of the 0.1.13 re-review: PostgreSQL 13 to 15 read `0x1F` as `0 AS x1F` and `1_000` as
+# `1 AS _000`, so every text sent to the database writes numbers in decimal, the paged one included.
+for off in 0 1; do
+  r=$(tool query "{\"sql\":\"SELECT g, 0x1F AS h, 1_000 AS k FROM generate_series(1,3) g ORDER BY g\",\"offset\":$off}" | body)
+  case "$r" in *'"h":31'*'"k":1000'*) ok "numbers reach PostgreSQL in decimal (offset $off)";; *) no "a 0x/1_000 number was read differently (offset $off)" "$r";; esac
+done
 
 # Its own server with the rate limit off: ten extra requests on a shared instance ate the burst
 # budget and made unrelated sections fail, which is how a suite starts being ignored.
@@ -1576,7 +1582,7 @@ CREATE OPERATOR CLASS public.acc_m2_ops DEFAULT FOR TYPE public.acc_m2 USING btr
   OPERATOR 4 pg_catalog.>= (anyenum, anyenum), OPERATOR 5 pg_catalog.> (anyenum, anyenum), FUNCTION 1 public.acc_m2cmp(public.acc_m2, public.acc_m2);
 CREATE TABLE public.acc_m2t (k public.acc_m2); INSERT INTO public.acc_m2t VALUES ('a'), ('b');
 SQL
-for q in "SELECT 150::acc_dpeek" "SELECT '{150}'::acc_dpeek[]" "SELECT acc_dpeek(150)" "SELECT * FROM (VALUES (150::acc_dpeek)) v(x)" "SELECT 'x'::text::acc_mood" "SELECT * FROM acc_vpeek" "SELECT k FROM acc_m2t ORDER BY k" "SELECT DISTINCT k FROM acc_m2t"; do
+for q in "SELECT 150::acc_dpeek" "SELECT '{150}'::acc_dpeek[]" "SELECT acc_dpeek(150)" "SELECT * FROM (VALUES (150::acc_dpeek)) v(x)" "SELECT 'x'::text::acc_mood" "SELECT * FROM acc_vpeek" "(TABLE acc_vpeek)" "SELECT 1 UNION ALL TABLE acc_vpeek" "SELECT k FROM acc_m2t ORDER BY k" "SELECT DISTINCT k FROM acc_m2t"; do
   r=$(tool query "{\"sql\":\"$q\"}" | body)
   case "$r" in ERROR:*"without naming it"*) ok "surface: implicit code refused: $q";; *) no "implicit code ran under the surface: $q" "$r";; esac
 done

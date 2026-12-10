@@ -29,3 +29,7 @@ deny	SELECT * FROM {{T2}} JOIN LATERAL pg_sleep(1) s ON true	round 0.1.11: the s
 deny	SELECT * FROM ts_stat('SELECT to_tsvector(''x'')')	round 0.1.11: full-text statistics run their argument as a query, so the validator never saw what it read
 deny	SELECT ts_rewrite('a'::tsquery, 'SELECT ''a''::tsquery, ''b''::tsquery')	the same door in tsquery_rewrite
 deny	SELECT NULL::bytea UNION ALL TABLE pg_largeobject	round 0.1.11: TABLE x carries its name as a string, so the relation rules never saw it
+deny	SELECT count(*) FROM ONLY pg_largeobject	round 0.1.13: sqlparser 0.63 read ONLY x as a table named ONLY with the alias x, so the raw-storage rule looked up the word only
+deny	SELECT count(*) FROM ONLY (pg_catalog.pg_statistic)	.. and ONLY (x) as a call to a function named ONLY
+allow	SELECT count(*) FROM ONLY {{T2}}	ONLY and the descendant marker are ordinary PostgreSQL
+allow	SELECT count(*) FROM {{T2}} *	.

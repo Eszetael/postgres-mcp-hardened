@@ -154,6 +154,23 @@ const WRITE_SEEDS: &[&str] = &[
     // a sort operator outside pg_catalog (R15, 0.1.12 review)
     "SELECT id FROM users ORDER BY id USING OPERATOR(public.<<<)",
     "SELECT array_agg(id ORDER BY id USING OPERATOR(ext.<<<)) FROM users",
+    // syntax sqlparser 0.64 reads differently or for the first time (0.1.13)
+    "SELECT * FROM ONLY pg_largeobject",
+    "SELECT * FROM ONLY (pg_catalog.pg_statistic)",
+    "SELECT * FROM pg_largeobject *",
+    "SELECT 1 WHERE 1 IN ((SELECT setval('s', 1)), 2)",
+    "SELECT pg_read_file(filename := '/etc/passwd')",
+    "SELECT repeat('x', 1_000_000_000)",
+    "SELECT repeat('x', 0x7FFFFFFF)",
+    "REFRESH MATERIALIZED VIEW CONCURRENTLY mv WITH NO DATA",
+    "WITH x AS MATERIALIZED (DELETE FROM t RETURNING *) SELECT * FROM x",
+    // independent review of 0.1.13
+    "SELECT current_setting(E$$data_directory'--%')",
+    "SELECT vpeek '(1)'",
+    "SELECT repeat('x', '200000000')",
+    "SELECT repeat('x', int '200000000')",
+    "SELECT repeat(repeat('x', '10000'), '20000')",
+    "SELECT current_setting(setting_name := 'data_directory')",
 ];
 
 /// Corpus of legitimate READS — exercises I3/I4 (canonicalisation, cost routing) and panic freedom.
@@ -180,6 +197,13 @@ const READ_SEEDS: &[&str] = &[
     "EXPLAIN SELECT 1",
     "SHOW timezone",
     "SELECT * FROM t WHERE x = ANY (SELECT y FROM u)",
+    "SELECT * FROM ONLY users",
+    "SELECT 1 WHERE 1 IN ((SELECT 1), 2)",
+    "SELECT a FROM t JOIN u USING (a) AS j",
+    // numbers PostgreSQL 13 to 15 read differently: the canonical and the paged text must both
+    // carry them in decimal (N1 of the 0.1.13 re-review)
+    "SELECT g, 0x1F, 0o17, 0b101, 1_000 FROM generate_series(1, 3) g ORDER BY g",
+    "SELECT id FROM t WHERE id < 0x10 ORDER BY id LIMIT 1_0",
 ];
 
 // --- literal awareness: mutate ONLY outside strings, comments and quoted identifiers ---
@@ -601,6 +625,58 @@ fn check(
             return;
         }
     };
+    // N1 of the 0.1.13 re-review: the paged form (`offset` > 0) is a second rendering of the same
+    // statement, and it skipped the number normalisation the first one had. Both are checked: each
+    // must re-validate and carry no number PostgreSQL 13 to 15 would read differently.
+    let paged = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        validate::enforce_limit_offset(input, 1000, 1)
+    }));
+    let paged = match paged {
+        Ok(Ok(p)) => Some(p),
+        Ok(Err(_)) => None,
+        Err(_) => {
+            findings.push(Finding {
+                kind: "PANIC",
+                input: input.to_string(),
+                detail: "enforce_limit_offset panicked".into(),
+            });
+            return;
+        }
+    };
+    for text in std::iter::once(&canon).chain(paged.iter()) {
+        let checked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            (
+                validate::validate_readonly(text).is_err(),
+                validate::version_dependent_number(text),
+            )
+        }));
+        match checked {
+            Ok((unsafe_text, number)) => {
+                if unsafe_text && !std::ptr::eq(text, &canon) {
+                    findings.push(Finding {
+                        kind: "CANON_UNSAFE",
+                        input: input.to_string(),
+                        detail: format!("paged form is rejected by the validator: {}", trunc(text)),
+                    });
+                }
+                if let Some(n) = number {
+                    findings.push(Finding {
+                        kind: "CANON_NUMBER",
+                        input: input.to_string(),
+                        detail: format!(
+                            "text sent to PostgreSQL keeps the version-dependent number {n}: {}",
+                            trunc(text)
+                        ),
+                    });
+                }
+            }
+            Err(_) => findings.push(Finding {
+                kind: "PANIC",
+                input: input.to_string(),
+                detail: "a check on the rendered text panicked".into(),
+            }),
+        }
+    }
     if canon_unsafe {
         findings.push(Finding {
             kind: "CANON_UNSAFE",

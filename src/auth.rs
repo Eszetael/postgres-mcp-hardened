@@ -82,9 +82,14 @@ mod tests {
 
     // Ephemeral RS256 pair generated at RUNTIME — NO private key lives in the source
     // (a hard requirement for a security product going public). Generated once per test process.
+    //
+    // The randomness comes from `rsa::rand_core::OsRng`, the operating system's CSPRNG through the
+    // very `rand_core` (0.6) that `rsa` 0.9 is written against. `rand` 0.10 implements `rand_core`
+    // 0.10, whose traits `rsa` 0.9 does not accept, so a direct `rand` dependency could only be
+    // bridged by a second generator of our own; this is test-only key material, and using the
+    // generator the key crate already trusts keeps it one moving part smaller.
     static KEYS: Lazy<(String, String)> = Lazy::new(|| {
-        let mut rng = rand::thread_rng();
-        let sk = RsaPrivateKey::new(&mut rng, 2048).expect("gen rsa");
+        let sk = RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048).expect("gen rsa");
         let pk = RsaPublicKey::from(&sk);
         let priv_pem = sk
             .to_pkcs8_pem(LineEnding::LF)
@@ -105,8 +110,7 @@ mod tests {
     /// distinguishable, and only a different key proves that.
     fn other_priv_pem() -> Vec<u8> {
         static OTHER: Lazy<String> = Lazy::new(|| {
-            let mut rng = rand::thread_rng();
-            RsaPrivateKey::new(&mut rng, 2048)
+            RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048)
                 .expect("gen rsa")
                 .to_pkcs8_pem(LineEnding::LF)
                 .expect("priv pem")
