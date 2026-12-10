@@ -2893,16 +2893,19 @@ fn known_call_size(name: &str, args: &[&Expr], b: &[u64]) -> Result<Option<u64>,
         }
         // casefold (PostgreSQL 18): full case folding maps a character to at most three
         "casefold" => arg(0).saturating_mul(3).saturating_add(SMALL),
-        // ST_Buffer(geometry, radius [, quad_segs or 'quad_segs=N ..']): every vertex can gain a
-        // round join of 4 x quad_segs points (8 by default). Not measured against PostGIS.
+        // ST_Buffer(geometry, radius [, quad_segs or 'quad_segs=N ..']): every input vertex can
+        // become a round join of 4 x quad_segs + 1 points of 16 bytes, twice that as text. The
+        // input has at most one vertex per two bytes. Measured in round 2 of the 0.1.14 review on
+        // PostGIS 3.5: a 5000-point MULTIPOINT with quad_segs=64 was 20.6 MB, 41 MB as text, which
+        // the earlier bound put at 9 MB.
         "st_buffer" => {
             let k = match args.get(2) {
                 None => 8,
                 Some(a) => buffer_quad_segs(a),
             };
-            arg(0)
-                .saturating_add(SMALL)
-                .saturating_mul(k.saturating_mul(4).saturating_add(8))
+            (arg(0) / 2 + 1)
+                .saturating_mul(k.saturating_mul(4).saturating_add(1))
+                .saturating_mul(32)
         }
         "regexp_match" | "regexp_matches" => {
             let groups = args
@@ -8154,6 +8157,20 @@ mod review_0114_tests {
         }
         allowed("SELECT (SELECT max(id) FROM t) FROM (SELECT 1 AS n) s");
         allowed("SELECT (SELECT repeat(name, 2) FROM t LIMIT 1) FROM (SELECT 'x' AS v) s");
+    }
+
+    /// ST_Buffer: (4 x quad_segs + 1) points of 16 bytes per input vertex, twice as text.
+    #[test]
+    fn st_buffer_counts_every_vertex() {
+        let pts = (0..5000)
+            .map(|i| format!("{} {}", i % 100, i / 100))
+            .collect::<Vec<_>>()
+            .join(",");
+        refused(&format!(
+            "SELECT length(ST_AsText(ST_Buffer(ST_GeomFromText('MULTIPOINT({pts})'), 1, 'quad_segs=64')))"
+        ));
+        allowed("SELECT ST_Buffer(ST_MakePoint(0,0), 10)");
+        allowed("SELECT ST_Buffer(ST_MakePoint(0,0), 10, 'quad_segs=16')");
     }
 
     // END review_0114_tests
