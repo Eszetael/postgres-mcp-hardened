@@ -926,7 +926,7 @@ Reproduce it with `tests/soak.sh` rather than believing the paragraph.
 | `MCP_SERVER_LABEL` | name shown in the client UI, e.g. `production` → `postgres-mcp-hardened (production)` |
 | `MCP_SHOW_PARTITIONS` | `1` to list partition children as well (hidden by default) |
 | `MCP_ALLOW_FUNCTIONS` | comma-separated catalog functions to permit that we do not know to be read-only |
-| `MCP_TRUSTED_EXTENSIONS` | comma-separated extensions whose functions count as built-in under a surface allowlist (default `pgcrypto,citext,hstore,pg_trgm,uuid-ossp,ltree,cube,earthdistance`; empty = none). With an allowlist active, start-up prints a warning naming every installed extension (PostGIS, pgvector, TimescaleDB, ...) that is not in this list, with the value to set |
+| `MCP_TRUSTED_EXTENSIONS` | comma-separated extensions whose functions count as built-in under a surface allowlist (default `pgcrypto,citext,hstore,pg_trgm,uuid-ossp,ltree,cube,earthdistance`; empty = none). With an allowlist active, start-up prints a warning naming every installed extension (PostGIS, pgvector, TimescaleDB, ...) that is not in this list, with the value to set. Extensions that reach outside the database (`dblink`, `postgres_fdw`, `file_fdw`, `adminpack`, `lo`, untrusted languages such as `plpython3u`) are named separately as ones not to trust and are never in that value |
 | `MCP_SSLROOTCERT` | path to a PEM CA bundle for TLS to PostgreSQL (e.g. the AWS RDS bundle); system and Mozilla roots are trusted by default |
 | `MCP_MAX_INFLIGHT_PER_CLIENT` | max concurrent requests from one client (default 4; `0` disables) |
 | `MCP_RATE_RPM` | per-client request rate limit (default 120/min; `0` disables) |
