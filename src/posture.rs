@@ -35,7 +35,25 @@ pub(crate) struct RoleFacts {
     /// Every writable relation found (oid, name), so a re-check can tell a NEW write privilege
     /// from one that was there at start-up.
     pub(crate) writable_set: Vec<(u64, String)>,
+    /// Sequences the role may call `nextval` on (USAGE), which advances them.
+    pub(crate) sequence_usage: u64,
+    /// Schemas the role may create objects in.
+    pub(crate) create_schemas: Vec<String>,
+    /// CREATE on the current database (new schemas).
+    pub(crate) create_in_database: bool,
 }
+
+/// Privileges the write check does not count as writing, reported as notes (0.1.14 review, item 8).
+/// The read-only transaction and the validator stop each of them; a role meant only to read should
+/// not hold them either.
+const NOTES_SQL: &str = "SELECT \
+     (SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+       WHERE c.relkind = 'S' AND n.nspname NOT IN ('pg_catalog','information_schema') \
+         AND n.nspname NOT LIKE 'pg\\_%' AND has_sequence_privilege(c.oid, 'USAGE')) AS seq_usage, \
+     (SELECT array_agg(nspname::text ORDER BY nspname) FROM pg_namespace \
+       WHERE nspname NOT IN ('pg_catalog','information_schema') AND nspname NOT LIKE 'pg\\_%' \
+         AND has_schema_privilege(oid, 'CREATE')) AS create_schemas, \
+     has_database_privilege(current_database(), 'CREATE') AS create_in_db";
 
 impl RoleFacts {
     /// The facts as findings with stable keys, so two evaluations can be compared: the re-check
@@ -292,6 +310,20 @@ fn evaluate_with(run: &mut dyn FnMut(&str) -> Result<Value, String>) -> Result<R
                     .collect()
             })
             .unwrap_or_default();
+    }
+    // `query_catalog` hands a SELECT back through to_jsonb, so the array arrives as JSON.
+    if let Some(n) = rows(run(NOTES_SQL)?).first() {
+        facts.sequence_usage = as_u64(n, "seq_usage");
+        facts.create_schemas = n
+            .get("create_schemas")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default();
+        facts.create_in_database = as_bool(n, "create_in_db");
     }
     Ok(facts)
 }
@@ -937,6 +969,9 @@ pub(crate) fn report(db: Option<&str>) -> Value {
                     fix: None,
                 });
             }
+            for n in state_change_notes(f) {
+                findings.push(n);
+            }
         }
         None => findings.push(Finding {
             id: "role.unknown",
@@ -1087,6 +1122,49 @@ pub(crate) fn report(db: Option<&str>) -> Value {
         "note": "The grade is the worst finding, not an average. A is: a role that cannot write, \
                  authentication where it is exposed, a keyed audit, and an encrypted connection."
     })
+}
+
+/// Privileges that change state without being a table write: the read-only transaction and the
+/// validator stop each of them, so they are notes, not reasons to refuse.
+fn state_change_notes(f: &RoleFacts) -> Vec<Finding> {
+    let mut out = Vec::new();
+    if f.sequence_usage > 0 {
+        out.push(Finding {
+            id: "role.sequence_usage",
+            severity: Severity::Note,
+            fact: format!(
+                "the role {} holds USAGE on {} sequence(s), which lets nextval() advance them",
+                f.user, f.sequence_usage
+            ),
+            fix: Some(
+                "REVOKE USAGE ON ALL SEQUENCES IN SCHEMA <schema> FROM <role>; GRANT SELECT on them \
+                 instead if reading currval is needed"
+                    .into(),
+            ),
+        });
+    }
+    if !f.create_schemas.is_empty() {
+        out.push(Finding {
+            id: "role.schema_create",
+            severity: Severity::Note,
+            fact: format!(
+                "the role {} may create objects in schema(s) {} (on PostgreSQL 14 and older PUBLIC \
+                 holds CREATE on public by default)",
+                f.user,
+                f.create_schemas.join(", ")
+            ),
+            fix: Some("REVOKE CREATE ON SCHEMA <schema> FROM PUBLIC, <role>".into()),
+        });
+    }
+    if f.create_in_database {
+        out.push(Finding {
+            id: "role.database_create",
+            severity: Severity::Note,
+            fact: format!("the role {} may create schemas in this database", f.user),
+            fix: Some("REVOKE CREATE ON DATABASE <db> FROM PUBLIC, <role>".into()),
+        });
+    }
+    out
 }
 
 /// The MCP tool. Wrapped as untrusted output like everything else: it carries table names that came
@@ -1326,6 +1404,22 @@ mod tests {
             None,
             "0 switches it off"
         );
+    }
+
+    /// 0.1.14 review, item 8: privileges that change state without a table write are reported.
+    #[test]
+    fn sequence_usage_and_schema_create_are_notes_not_refusals() {
+        let f = facts(|r| {
+            r.sequence_usage = 2;
+            r.create_schemas = vec!["public".into()];
+        });
+        let ids: Vec<&str> = state_change_notes(&f).iter().map(|n| n.id).collect();
+        assert_eq!(ids, ["role.sequence_usage", "role.schema_create"]);
+        assert!(state_change_notes(&f)
+            .iter()
+            .all(|n| n.severity == Severity::Note));
+        assert!(f.excessive().is_empty(), "notes must not refuse a listener");
+        assert!(state_change_notes(&facts(|_| {})).is_empty());
     }
 
     fn facts(f: impl FnOnce(&mut RoleFacts)) -> RoleFacts {
