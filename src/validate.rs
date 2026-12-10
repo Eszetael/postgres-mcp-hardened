@@ -2137,7 +2137,7 @@ fn subquery_size(q: &Query, whole: &Expr) -> Result<Sz, String> {
         }
     }
     // `(SELECT v FROM (SELECT repeat('x', 8000000) v) s)`: sized through its own FROM
-    if let Some(Sz::Bytes(b)) = in_query_scope(q, |e| size_of(e)).transpose()? {
+    if let Some(Sz::Bytes(b)) = in_query_scope(q, size_of).transpose()? {
         return Ok(Sz::Bytes(b));
     }
     Ok(if is_constant_expr(whole) {
