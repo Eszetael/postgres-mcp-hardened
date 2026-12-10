@@ -1918,38 +1918,67 @@ fn size_of_uncached(expr: &Expr) -> Result<Sz, String> {
     })
 }
 
-/// The size of a literal, and of the `numeric` it can become: `'1e131071'` is nine bytes of text
-/// and, read as a number (`'1e131071' + 0`), 131072 digits.
+/// The size of a literal, and of every `numeric` it can hold: `'1e131071'` is nine bytes of text
+/// and, read as a number (`'1e131071' + 0`), 131072 digits; `'[1e131071, 1e131071]'::jsonb`
+/// holds two. Every number written with an exponent anywhere in the text counts what it expands
+/// to (a negative exponent too: `1e-16383` is 16383 digits after the point), at most the widest
+/// numeric each. A `X'..'` bit string shows four characters per hex digit.
 fn literal_size(v: &Value) -> u64 {
     let text = match string_literal_text(v) {
         Some(t) => t.to_string(),
         None => v.to_string(),
     };
     let len = text.len() as u64;
-    let t = text.trim().to_ascii_lowercase();
-    let expanded = match t.find('e') {
-        Some(at) if at > 0 => {
-            let (m, e) = (&t[..at], &t[at + 1..]);
-            let mantissa_ok = m
-                .trim_start_matches(['+', '-'])
-                .chars()
-                .all(|c| c.is_ascii_digit() || c == '.' || c == '_');
-            let exp: Option<u64> = e
-                .trim_start_matches(['+', '-'])
-                .chars()
-                .filter(|c| *c != '_')
-                .try_fold(0u64, |a, c| {
-                    c.to_digit(10)
-                        .map(|d| a.saturating_mul(10).saturating_add(d as u64))
-                });
-            match (mantissa_ok, exp) {
-                (true, Some(x)) => x.min(NUMERIC_MAX_TEXT).saturating_add(len),
-                _ => 0,
-            }
-        }
-        _ => 0,
+    let shown = match v {
+        Value::HexStringLiteral(h) => (h.len() as u64).saturating_mul(4),
+        _ => len,
     };
-    len.max(expanded)
+    shown.saturating_add(exponent_expansion(&text))
+}
+
+/// What the numbers with an exponent in a text add when read as `numeric`. A number counts only
+/// where it stands as a token of its own (start of text, or after a delimiter such as `[`, `{`,
+/// `,`, `:`, a space or a quote, and the same after it), so a hex digest like `4e9800998` inside a
+/// longer word does not count.
+fn exponent_expansion(text: &str) -> u64 {
+    let c: Vec<char> = text.chars().collect();
+    let word = |ch: char| ch.is_alphanumeric() || ch == '_' || ch == '.';
+    let mut total: u64 = 0;
+    let mut i = 0;
+    while i < c.len() {
+        let starts = (c[i].is_ascii_digit() || c[i] == '.') && (i == 0 || !word(c[i - 1]));
+        if !starts {
+            i += 1;
+            continue;
+        }
+        let mut j = i;
+        let mut digits = false;
+        while j < c.len() && (c[j].is_ascii_digit() || c[j] == '.' || c[j] == '_') {
+            digits |= c[j].is_ascii_digit();
+            j += 1;
+        }
+        if digits && j < c.len() && (c[j] == 'e' || c[j] == 'E') {
+            let mut k = j + 1;
+            if k < c.len() && (c[k] == '+' || c[k] == '-') {
+                k += 1;
+            }
+            let mut exp: u64 = 0;
+            let from = k;
+            while k < c.len() && (c[k].is_ascii_digit() || c[k] == '_') {
+                if let Some(d) = c[k].to_digit(10) {
+                    exp = exp.saturating_mul(10).saturating_add(d as u64);
+                }
+                k += 1;
+            }
+            if k > from && (k == c.len() || !word(c[k])) {
+                total = total.saturating_add(exp.min(NUMERIC_MAX_TEXT));
+            }
+            i = k.max(i + 1);
+        } else {
+            i = j.max(i + 1);
+        }
+    }
+    total
 }
 
 /// The size of a value cast to a type that pads: `char(n)` to n characters, `bit(n)` to n bits,
@@ -7049,4 +7078,44 @@ mod sqlparser_064_tests {
         let e = validate_readonly(sql).expect_err(sql).to_string();
         assert!(e.contains("not PostgreSQL syntax"), "{sql} -> {e}");
     }
+}
+
+/// Findings of the independent review of the 0.1.14 validator branch, each verified there against
+/// PostgreSQL 17 with a 1 GB memory limit.
+#[cfg(test)]
+mod review_0114_tests {
+    use super::validate_readonly;
+
+    fn refused(sql: &str) {
+        assert!(validate_readonly(sql).is_err(), "should be refused: {sql}");
+    }
+
+    fn allowed(sql: &str) {
+        if let Err(e) = validate_readonly(sql) {
+            panic!("{sql} should pass, got: {e}");
+        }
+    }
+
+    /// Numbers with an exponent inside a composite literal each become a numeric of up to 147 kB
+    /// when the literal is read as jsonb or numeric[] (OOM in the cost guard's EXPLAIN VERBOSE).
+    #[test]
+    fn every_exponent_in_a_literal_counts() {
+        let many = |open: &str, close: &str, ty: &str| {
+            format!(
+                "SELECT length('{open}{}{close}'::{ty}::text)",
+                vec!["1e131071"; 80].join(",")
+            )
+        };
+        refused(&many("[", "]", "jsonb"));
+        refused(&many("{", "}", "numeric[]"));
+        refused(&format!(
+            "SELECT '{{{}}}'::numeric[]",
+            vec!["1e-16383"; 600].join(",")
+        ));
+        // a digest is a word, not a number
+        allowed("SELECT md5('x') = 'd41d8cd98f00b204e9800998ecf8427e'");
+        allowed("SELECT '[1e3, 2.5e-2]'::jsonb, 1e10, '1e5'::numeric");
+    }
+
+    // END review_0114_tests
 }
