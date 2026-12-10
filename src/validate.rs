@@ -172,8 +172,11 @@ pub fn validate_readonly(sql: &str) -> Result<(), ValidationError> {
         row_refs,
         evasion: None,
         oversized: None,
+        folded: FoldedTotal::default(),
     };
+    let scope = ConstantCteScope::enter(&ast[0]);
     let _ = ast[0].visit(&mut scanner);
+    drop(scope);
     if let Some(m) = scanner.oversized {
         return Err(ValidationError::OversizedConstant(m));
     }
@@ -457,6 +460,7 @@ struct SecurityScanner {
     /// Table names and aliases in this statement, lower-cased. Only collected when redaction is on.
     row_refs: std::collections::HashSet<String>,
     oversized: Option<String>,
+    folded: FoldedTotal,
     evasion: Option<String>,
     redaction_on: bool,
 }
@@ -735,6 +739,46 @@ fn joins_in_factor<'a>(tf: &'a TableFactor, out: &mut Vec<&'a Join>) {
     }
 }
 
+/// The folded constants of one statement, added up. Each stays under the result cap on its own in
+/// `SELECT repeat('x', 8000000), repeat('x', 8000000), ...`, and four thousand of them fit in the
+/// 100 kB a statement may have: the planner builds them all. So does `length(repeat('x', 5000000))`,
+/// whose result is a number: every intermediate value is built and kept while planning, so every
+/// constant node counts, except parentheses and a collation, which build nothing, and a cast, which
+/// counts only what it adds. The limit is `FOLDED_TOTAL_CAP`: each value is already held to the
+/// result cap, so this only has to stop the multiplication, not a value someone could have had.
+const FOLDED_TOTAL_CAP: u64 = 4 * crate::db::MAX_RESULT_BYTES as u64;
+
+#[derive(Default)]
+struct FoldedTotal {
+    bytes: u64,
+}
+
+impl FoldedTotal {
+    fn add(&mut self, expr: &Expr, bytes: u64) -> Option<String> {
+        let built = match expr {
+            Expr::Nested(_) | Expr::Collate { .. } => 0,
+            Expr::Cast { expr: inner, .. } => match size_of(inner) {
+                Ok(Sz::Bytes(i)) => bytes.saturating_sub(i),
+                _ => bytes,
+            },
+            _ => bytes,
+        };
+        self.add_bytes(built)
+    }
+    fn add_bytes(&mut self, built: u64) -> Option<String> {
+        self.bytes = self.bytes.saturating_add(built);
+        (self.bytes > FOLDED_TOTAL_CAP).then(|| {
+            format!(
+                "constant expressions that together fold to about {} MB, past the {} MB this \
+                 server lets one statement have PostgreSQL build during planning, before any \
+                 limit here applies",
+                self.bytes / 1_048_576,
+                FOLDED_TOTAL_CAP / 1_048_576
+            )
+        })
+    }
+}
+
 impl Visitor for SecurityScanner {
     type Break = ();
     fn pre_visit_query(&mut self, q: &Query) -> ControlFlow<()> {
@@ -765,10 +809,11 @@ impl Visitor for SecurityScanner {
         self.positional_evasion(q)?;
         ControlFlow::Continue(())
     }
-    fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
-        // A constant the planner will fold into something this server could never return. Checked
-        // before anything else, because the cost of NOT checking is paid by the database during
-        // planning, which is upstream of every other control here. See `folded_size_estimate`.
+    fn post_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+        // A constant the planner will fold into something this server could never return. See
+        // `folded_size_estimate`. Checked AFTER a node's operands (post-order), so each size is
+        // worked out once, from sizes already known, and an operator chain 30000 deep is neither
+        // walked again at every level nor recursed into at once.
         let estimate = match folded_size_estimate(expr) {
             Ok(e) => e,
             Err(why) => {
@@ -778,16 +823,17 @@ impl Visitor for SecurityScanner {
         };
         if let Some(bytes) = estimate {
             if bytes > crate::db::MAX_RESULT_BYTES as u64 {
-                self.oversized = Some(format!(
-                    "a constant expression that folds to about {} MB, which is past the {} MB this \
-                     server can return — PostgreSQL would build it during planning, before any \
-                     limit here applies",
-                    bytes / 1_048_576,
-                    crate::db::MAX_RESULT_BYTES / 1_048_576
-                ));
+                self.oversized = Some(oversized_message(bytes));
+                return ControlFlow::Break(());
+            }
+            if let Some(m) = self.folded.add(expr, bytes) {
+                self.oversized = Some(m);
                 return ControlFlow::Break(());
             }
         }
+        ControlFlow::Continue(())
+    }
+    fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
         // A redacted column may not even be NAMED. Filtering it out of the result would be a
         // false comfort: `SELECT password AS pw` renames it, `SELECT md5(password)` leaks it a
         // character at a time. Refusing the reference closes both, and masking the value in the
@@ -1167,7 +1213,33 @@ impl Visitor for SecurityScanner {
                     self.hit = Some(msg);
                     return ControlFlow::Break(());
                 }
-                ControlFlow::Continue(())
+                // `SELECT * FROM repeat('x', 200000000)`: a call in FROM is folded like one in the
+                // select list, and its arguments are not a `Function` node the expression check
+                // would see as one.
+                let args: &[FunctionArg] = match tf {
+                    TableFactor::Table { args: Some(a), .. } => &a.args,
+                    TableFactor::Function { args, .. } => args,
+                    _ => &[],
+                };
+                match call_size(name, args, None) {
+                    Ok(Sz::Bytes(b)) if b > crate::db::MAX_RESULT_BYTES as u64 => {
+                        self.oversized = Some(oversized_message(b));
+                        ControlFlow::Break(())
+                    }
+                    // its arguments are counted as they are walked
+                    Ok(Sz::Bytes(b)) => match self.folded.add_bytes(b) {
+                        Some(m) => {
+                            self.oversized = Some(m);
+                            ControlFlow::Break(())
+                        }
+                        None => ControlFlow::Continue(()),
+                    },
+                    Ok(_) => ControlFlow::Continue(()),
+                    Err(why) => {
+                        self.oversized = Some(why);
+                        ControlFlow::Break(())
+                    }
+                }
             }
             // Their expressions still pass through `pre_visit_expr`.
             TableFactor::Table { args: None, .. }
@@ -1186,6 +1258,15 @@ impl Visitor for SecurityScanner {
             TableFactor::SemanticView { .. } => refuse_unwritten(self, "SEMANTIC_VIEW"),
         }
     }
+}
+
+fn oversized_message(bytes: u64) -> String {
+    format!(
+        "a constant expression that folds to about {} MB, which is past the {} MB this server can \
+         return — PostgreSQL would build it during planning, before any limit here applies",
+        bytes / 1_048_576,
+        crate::db::MAX_RESULT_BYTES / 1_048_576
+    )
 }
 
 fn refuse_unwritten(scanner: &mut SecurityScanner, what: &str) -> ControlFlow<()> {
@@ -1491,8 +1572,7 @@ pub fn relations_named(sql: &str) -> Vec<(String, String)> {
     c.0
 }
 
-/// The size a constant string expression will have after PostgreSQL folds it, when that can be
-/// worked out from literals alone.
+/// The size a constant expression will have after PostgreSQL folds it.
 ///
 /// PostgreSQL evaluates constant expressions during planning, so `SELECT repeat('x', 100000000)`
 /// materialises 100 MB before any cost is reported, and `EXPLAIN VERBOSE` then prints the folded
@@ -1506,27 +1586,42 @@ pub fn relations_named(sql: &str) -> Vec<(String, String)> {
 /// work whose result is unreachable by construction. Refusing it costs a caller nothing they could
 /// have had.
 ///
-/// **This is a partial control and worth being honest about.** It reasons about a list of function
-/// names, which is the shape of control this file criticises elsewhere, and it only sees sizes that
-/// literals make computable. `repeat(col, 100000000)` over a column is not covered, and neither is
-/// anything the planner folds from a source this cannot read. It closes the cheap, obvious version.
+/// **How it is closed (0.1.14).** Up to 0.1.13 this was a list of five amplifiers with a size
+/// model, and any other constant call was assumed to be about the size of its arguments. That
+/// assumption was the hole: `format('%200000000s', 'x')`, `regexp_replace` with a large
+/// replacement, `repeat(md5('x'), 7000000)` and `repeat(version(), 1000000)` each built about
+/// 200 MB on PostgreSQL 17. The rule is now fail-closed over the planner's own notion of a
+/// constant: in an expression that reads no column, no parameter and no stored relation, EVERY
+/// node is sized, and a function call is sized only when it is on the list in `known_call_size`,
+/// each entry with an upper bound on its result as a function of its arguments' sizes. A call
+/// that is not on the list is refused with its name (`MCP_ALLOW_FUNCTIONS` accepts it, sized as
+/// its arguments plus `CATALOG_TEXT`). A call that reads a column is not folded and is left to run
+/// time, as before; so is anything the planner cannot fold.
+///
+/// What remains outside, and is written down in THREAT_MODEL.md: growth at RUN time, which no
+/// static check can bound without refusing ordinary queries — `repeat(col, n)` over a column,
+/// `string_agg` over many rows, a count read from a CTE or a table. The bounds below are upper
+/// bounds for PostgreSQL's built-ins as documented; a cast is sized as its operand, which can be
+/// up to about twice short for `bytea` rendered as hex.
 fn folded_size_estimate(expr: &Expr) -> Result<Option<u64>, String> {
     match size_of(expr)? {
         Sz::Bytes(b) => Ok(Some(b)),
-        Sz::Runtime | Sz::Unknown => Ok(None),
+        Sz::Runtime | Sz::RowSourced => Ok(None),
     }
 }
 
 /// What the size estimate knows about an expression.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Sz {
-    /// A constant whose folded size is about this many bytes.
+    /// Built from constants alone; about this many bytes at most.
     Bytes(u64),
-    /// Reads a column (or a parameter): nothing is built while planning.
+    /// Reads a column (or a parameter, or a stored relation): its size depends on the data, and
+    /// nothing is built while planning.
     Runtime,
-    /// Constant, but of a shape the estimate does not size. Fine as a value; refused as the count
-    /// of an amplifier (see `amplifier_count`).
-    Unknown,
+    /// Built from constants alone, but at execution, from rows a set-returning function or a
+    /// `VALUES` list produces (`(SELECT max(g) FROM generate_series(..) g)`). Not folded and not
+    /// sized; refused wherever its size or value would be multiplied (see `amplifier_size`).
+    RowSourced,
 }
 
 /// A number the estimate evaluated, or why it could not.
@@ -1539,6 +1634,15 @@ enum Num {
 
 const SIZE_CAP: u64 = 1 << 40; // saturate rather than overflow on absurd nesting
 
+/// A result of fixed, small width: a number, a boolean, a timestamp, a hash, a name.
+const SMALL: u64 = 64;
+/// The text of the widest `numeric`: 131072 digits before the point, 16383 after.
+const NUMERIC_MAX_TEXT: u64 = 147_500;
+/// Server state the caller does not choose: `version()`, a setting, the search path.
+const SERVER_TEXT: u64 = 64 * 1024;
+/// Catalogue text: an object's definition or comment. Written by whoever owns the object.
+const CATALOG_TEXT: u64 = 1 << 20;
+
 fn bytes_of(v: f64) -> u64 {
     if !v.is_finite() || v >= SIZE_CAP as f64 {
         SIZE_CAP
@@ -1549,76 +1653,441 @@ fn bytes_of(v: f64) -> u64 {
     }
 }
 
-/// The functions whose output size a constant argument multiplies, and which PostgreSQL folds while
-/// planning (all IMMUTABLE). A name is matched without its schema; `pg_catalog.repeat` is `repeat`.
+fn sat(v: u64) -> u64 {
+    v.min(SIZE_CAP)
+}
+
+/// The size of a node from the sizes of its operands: `Runtime` when any operand reads data,
+/// `RowSourced` when any is row-sourced, otherwise `f` of their byte sizes.
+fn gate(parts: &[Sz], f: impl FnOnce(&[u64]) -> u64) -> Sz {
+    if parts.contains(&Sz::Runtime) {
+        return Sz::Runtime;
+    }
+    if parts.contains(&Sz::RowSourced) {
+        return Sz::RowSourced;
+    }
+    let b: Vec<u64> = parts
+        .iter()
+        .map(|p| match p {
+            Sz::Bytes(b) => *b,
+            _ => 0,
+        })
+        .collect();
+    Sz::Bytes(sat(f(&b)))
+}
+
+fn sum_of(b: &[u64]) -> u64 {
+    b.iter().fold(0u64, |a, x| a.saturating_add(*x))
+}
+
+fn max_of(b: &[u64]) -> u64 {
+    b.iter().copied().max().unwrap_or(0)
+}
+
+/// The functions whose output size a constant argument multiplies. A name is matched without its
+/// schema; `pg_catalog.repeat` is `repeat`.
 const AMPLIFIERS: &[&str] = &["repeat", "lpad", "rpad", "array_fill", "replace"];
+
+/// Aggregates whose result grows with the number of rows they read. Their size is a run-time
+/// property (`string_agg` over `generate_series`), bounded by the statement timeout, not here.
+const GROWING_AGGREGATES: &[&str] = &[
+    "string_agg",
+    "array_agg",
+    "json_agg",
+    "jsonb_agg",
+    "json_agg_strict",
+    "jsonb_agg_strict",
+    "json_object_agg",
+    "jsonb_object_agg",
+    "json_object_agg_strict",
+    "jsonb_object_agg_strict",
+    "json_object_agg_unique",
+    "jsonb_object_agg_unique",
+    "json_object_agg_unique_strict",
+    "jsonb_object_agg_unique_strict",
+    "json_arrayagg",
+    "json_objectagg",
+    "xmlagg",
+    "range_agg",
+    "range_intersect_agg",
+];
 
 /// The size a constant expression folds to.
 ///
-/// The rule this enforces (R2 of the 0.1.13 review): PostgreSQL folds an expression while planning
-/// exactly when it is constant, so for every amplifier above the count argument is EVALUATED
+/// PostgreSQL folds an expression while planning exactly when it is constant, so every node of a
+/// constant expression is sized here, and for every amplifier the count argument is EVALUATED
 /// whenever it is constant, through every spelling PostgreSQL accepts for a number (string
 /// literals, scientific notation, casts, typed literals, unary signs, arithmetic, `abs`,
-/// `greatest`, a scalar subquery...). A constant count this function cannot evaluate is refused,
-/// not waved through; a count that reads a column is left to run time, where the statement timeout
-/// and the output cap apply. Nested amplifiers multiply.
+/// `greatest`, a scalar subquery, an array subscript...). A constant count this cannot evaluate is
+/// refused, not waved through; a count that reads a column is left to run time, where the
+/// statement timeout and the output cap apply. Nested amplifiers multiply.
 fn size_of(expr: &Expr) -> Result<Sz, String> {
+    let key = expr as *const Expr as usize;
+    if let Some(hit) = SIZE_MEMO.with(|m| m.borrow().as_ref().and_then(|m| m.get(&key).copied())) {
+        return Ok(hit);
+    }
+    let sz = size_of_uncached(expr)?;
+    SIZE_MEMO.with(|m| {
+        if let Some(m) = m.borrow_mut().as_mut() {
+            m.insert(key, sz);
+        }
+    });
+    Ok(sz)
+}
+
+thread_local! {
+    /// Sizes already worked out during one scan, by node address. The tree is not changed while it
+    /// is scanned, and nothing here sizes a temporary node, so an address names one node.
+    static SIZE_MEMO: std::cell::RefCell<Option<std::collections::HashMap<usize, Sz>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn size_of_uncached(expr: &Expr) -> Result<Sz, String> {
+    use sqlparser::ast::{AccessExpr, Subscript, UnaryOperator};
+    let opt = |e: &Option<Box<Expr>>| -> Result<Sz, String> {
+        match e {
+            Some(e) => size_of(e),
+            None => Ok(Sz::Bytes(0)),
+        }
+    };
     Ok(match expr {
         Expr::Nested(inner) => size_of(inner)?,
-        Expr::Cast { expr, .. } => size_of(expr)?,
+        Expr::Cast {
+            expr, data_type, ..
+        } => gate(&[size_of(expr)?], |b| padded_size(data_type, b[0])),
         Expr::Collate { expr, .. } => size_of(expr)?,
         Expr::Value(v) => match &v.value {
             Value::Placeholder(_) => Sz::Runtime,
-            other => match string_literal_text(other) {
-                Some(t) => Sz::Bytes(t.len() as u64),
-                None => Sz::Bytes(other.to_string().len() as u64),
-            },
+            other => Sz::Bytes(literal_size(other)),
         },
-        Expr::TypedString(ts) => Sz::Bytes(ts.value.to_string().len() as u64),
-        // `a || b` concatenates, so the sizes add.
-        Expr::BinaryOp { left, op, right }
-            if matches!(op, BinaryOperator::StringConcat)
-                || matches!(op, BinaryOperator::Custom(c) if pg_operator_name(c) == "||") =>
-        {
-            match (size_of(left)?, size_of(right)?) {
-                (Sz::Runtime, _) | (_, Sz::Runtime) => Sz::Runtime,
-                (Sz::Bytes(a), Sz::Bytes(b)) => Sz::Bytes(a.saturating_add(b).min(SIZE_CAP)),
-                (Sz::Bytes(a), Sz::Unknown) | (Sz::Unknown, Sz::Bytes(a)) => Sz::Bytes(a),
-                (Sz::Unknown, Sz::Unknown) => Sz::Unknown,
-            }
+        Expr::TypedString(ts) => {
+            Sz::Bytes(padded_size(&ts.data_type, literal_size(&ts.value.value)))
         }
-        Expr::Function(f) => {
-            let name = last_part_name(&f.name).unwrap_or_default();
-            if AMPLIFIERS.contains(&name.as_str()) {
-                return amplifier_size(&name, f);
-            }
-            if !is_constant_expr(expr) {
-                Sz::Runtime
-            } else {
-                // An unknown constant function: assume it keeps about the size of its inputs
-                // (`upper`, `md5`, `concat`...), so an amplifier wrapped in it still counts. Its own
-                // amplifiers inside are sized when the walk reaches them.
-                let mut total: Option<u64> = None;
-                for a in all_arg_exprs(f) {
-                    if let Sz::Bytes(b) = size_of(a)? {
-                        total = Some(total.unwrap_or(0).saturating_add(b).min(SIZE_CAP));
+        Expr::Identifier(_)
+        | Expr::CompoundIdentifier(_)
+        | Expr::Wildcard(_)
+        | Expr::QualifiedWildcard(..) => Sz::Runtime,
+        // an element, a slice or a field of a value is never larger than the value
+        Expr::CompoundFieldAccess { root, access_chain } => {
+            let mut parts = vec![size_of(root)?];
+            for a in access_chain {
+                match a {
+                    AccessExpr::Subscript(Subscript::Index { index }) => {
+                        parts.push(size_of(index)?)
                     }
+                    AccessExpr::Subscript(Subscript::Slice {
+                        lower_bound,
+                        upper_bound,
+                        stride,
+                    }) => {
+                        for e in [lower_bound, upper_bound, stride].into_iter().flatten() {
+                            parts.push(size_of(e)?);
+                        }
+                    }
+                    // a field name, not a value
+                    AccessExpr::Dot(_) => {}
                 }
-                total.map_or(Sz::Unknown, Sz::Bytes)
+            }
+            gate(&parts, |b| b[0])
+        }
+        Expr::BinaryOp { left, op, right } => {
+            let parts = [size_of(left)?, size_of(right)?];
+            gate(&parts, |b| binary_size(op, b[0], b[1]))
+        }
+        Expr::UnaryOp { op, expr } => gate(&[size_of(expr)?], |b| match op {
+            UnaryOperator::PGPostfixFactorial | UnaryOperator::PGPrefixFactorial => {
+                NUMERIC_MAX_TEXT
+            }
+            _ => b[0].saturating_add(SMALL),
+        }),
+        Expr::IsFalse(e)
+        | Expr::IsNotFalse(e)
+        | Expr::IsTrue(e)
+        | Expr::IsNotTrue(e)
+        | Expr::IsNull(e)
+        | Expr::IsNotNull(e)
+        | Expr::IsUnknown(e)
+        | Expr::IsNotUnknown(e) => gate(&[size_of(e)?], |_| 1),
+        Expr::IsDistinctFrom(a, b) | Expr::IsNotDistinctFrom(a, b) => {
+            gate(&[size_of(a)?, size_of(b)?], |_| 1)
+        }
+        Expr::IsJson { expr, .. } | Expr::IsNormalized { expr, .. } => {
+            gate(&[size_of(expr)?], |_| 1)
+        }
+        Expr::In { expr, .. } => gate(&[size_of(expr)?], |_| 1),
+        Expr::Between {
+            expr, low, high, ..
+        } => gate(&[size_of(expr)?, size_of(low)?, size_of(high)?], |_| 1),
+        Expr::Like { expr, pattern, .. }
+        | Expr::ILike { expr, pattern, .. }
+        | Expr::SimilarTo { expr, pattern, .. } => {
+            gate(&[size_of(expr)?, size_of(pattern)?], |_| 1)
+        }
+        Expr::AnyOp { left, right, .. } | Expr::AllOp { left, right, .. } => {
+            gate(&[size_of(left)?, size_of(right)?], |_| 1)
+        }
+        Expr::Exists { .. } => {
+            if is_constant_expr(expr) {
+                Sz::Bytes(1)
+            } else {
+                Sz::Runtime
             }
         }
-        _ if is_constant_expr(expr) => Sz::Unknown,
+        Expr::AtTimeZone {
+            timestamp,
+            time_zone,
+        } => gate(&[size_of(timestamp)?, size_of(time_zone)?], |_| SMALL),
+        Expr::Extract { expr, .. } => gate(&[size_of(expr)?], |_| SMALL),
+        Expr::Ceil { expr, .. } | Expr::Floor { expr, .. } => {
+            gate(&[size_of(expr)?], |b| b[0].saturating_add(SMALL))
+        }
+        Expr::Position { expr, r#in } => gate(&[size_of(expr)?, size_of(r#in)?], |_| SMALL),
+        Expr::Substring {
+            expr,
+            substring_from,
+            substring_for,
+            ..
+        } => gate(
+            &[size_of(expr)?, opt(substring_from)?, opt(substring_for)?],
+            |b| b[0],
+        ),
+        Expr::Trim {
+            expr,
+            trim_what,
+            trim_characters,
+            ..
+        } => {
+            let mut parts = vec![size_of(expr)?, opt(trim_what)?];
+            for c in trim_characters.iter().flatten() {
+                parts.push(size_of(c)?);
+            }
+            gate(&parts, |b| b[0])
+        }
+        Expr::Overlay {
+            expr,
+            overlay_what,
+            overlay_from,
+            overlay_for,
+        } => gate(
+            &[
+                size_of(expr)?,
+                size_of(overlay_what)?,
+                size_of(overlay_from)?,
+                opt(overlay_for)?,
+            ],
+            |b| b[0].saturating_add(b[1]),
+        ),
+        // the result is one of the branches; the conditions only decide which
+        Expr::Case {
+            operand,
+            conditions,
+            else_result,
+            ..
+        } => {
+            let mut results = Vec::new();
+            let mut others = vec![opt(operand)?];
+            for w in conditions {
+                others.push(size_of(&w.condition)?);
+                results.push(size_of(&w.result)?);
+            }
+            results.push(opt(else_result)?);
+            let n = results.len();
+            results.extend(others);
+            gate(&results, |b| max_of(&b[..n]))
+        }
+        Expr::Function(f) => function_size(f, expr)?,
+        Expr::Subquery(q) => subquery_size(q, expr)?,
+        Expr::Tuple(v) => {
+            let parts = v.iter().map(size_of).collect::<Result<Vec<_>, _>>()?;
+            gate(&parts, |b| {
+                sum_of(b).saturating_add(16u64.saturating_mul(b.len() as u64))
+            })
+        }
+        Expr::Array(a) => {
+            let parts = a.elem.iter().map(size_of).collect::<Result<Vec<_>, _>>()?;
+            gate(&parts, |b| {
+                sum_of(b)
+                    .saturating_add(8u64.saturating_mul(b.len() as u64))
+                    .saturating_add(24)
+            })
+        }
+        Expr::Interval(i) => gate(&[size_of(&i.value)?], |b| b[0].saturating_add(16)),
+        // Everything else is either a grouping construct, which is not a value, or syntax
+        // PostgreSQL does not have, which the scanner refuses by name with its own message.
         _ => Sz::Runtime,
     })
 }
 
+/// The size of a literal, and of the `numeric` it can become: `'1e131071'` is nine bytes of text
+/// and, read as a number (`'1e131071' + 0`), 131072 digits.
+fn literal_size(v: &Value) -> u64 {
+    let text = match string_literal_text(v) {
+        Some(t) => t.to_string(),
+        None => v.to_string(),
+    };
+    let len = text.len() as u64;
+    let t = text.trim().to_ascii_lowercase();
+    let expanded = match t.find('e') {
+        Some(at) if at > 0 => {
+            let (m, e) = (&t[..at], &t[at + 1..]);
+            let mantissa_ok = m
+                .trim_start_matches(['+', '-'])
+                .chars()
+                .all(|c| c.is_ascii_digit() || c == '.' || c == '_');
+            let exp: Option<u64> = e
+                .trim_start_matches(['+', '-'])
+                .chars()
+                .filter(|c| *c != '_')
+                .try_fold(0u64, |a, c| {
+                    c.to_digit(10)
+                        .map(|d| a.saturating_mul(10).saturating_add(d as u64))
+                });
+            match (mantissa_ok, exp) {
+                (true, Some(x)) => x.min(NUMERIC_MAX_TEXT).saturating_add(len),
+                _ => 0,
+            }
+        }
+        _ => 0,
+    };
+    len.max(expanded)
+}
+
+/// The size of a value cast to a type that pads: `char(n)` to n characters, `bit(n)` to n bits,
+/// an array of them per element (and there are no more elements than bytes). A type modifier of
+/// any other type is counted as bytes too, which over-counts and never under-counts.
+fn padded_size(dt: &sqlparser::ast::DataType, inner: u64) -> u64 {
+    use sqlparser::ast::{
+        ArrayElemTypeDef as A, CharacterLength as L, DataType as D, TypeModifier,
+    };
+    let pad = |dt: &D| -> u64 {
+        match dt {
+            D::Char(Some(L::IntegerLength { length, .. }))
+            | D::Character(Some(L::IntegerLength { length, .. })) => length.saturating_mul(4),
+            D::Bit(Some(n)) => n / 8 + 1,
+            D::Numeric(sqlparser::ast::ExactNumberInfo::Precision(p))
+            | D::Numeric(sqlparser::ast::ExactNumberInfo::PrecisionAndScale(p, _))
+            | D::Decimal(sqlparser::ast::ExactNumberInfo::Precision(p))
+            | D::Decimal(sqlparser::ast::ExactNumberInfo::PrecisionAndScale(p, _)) => *p,
+            D::Custom(_, mods) => mods
+                .iter()
+                .filter_map(|m| match m {
+                    TypeModifier::Number(n, _) => n.parse::<u64>().ok(),
+                    _ => None,
+                })
+                .max()
+                .unwrap_or(0)
+                .saturating_mul(4),
+            _ => 0,
+        }
+    };
+    match dt {
+        D::Array(
+            A::SquareBracket(e, _)
+            | A::AngleBracket(e)
+            | A::Parenthesis(e)
+            | A::ParenthesisNotNull(e)
+            | A::Qualified(e, _),
+        ) => {
+            let one = padded_size(e, 0);
+            inner.saturating_add(inner.saturating_mul(one))
+        }
+        other => inner.saturating_add(pad(other)),
+    }
+}
+
+/// A binary operator's result, from its operands' sizes.
+fn binary_size(op: &BinaryOperator, l: u64, r: u64) -> u64 {
+    use BinaryOperator as B;
+    match op {
+        B::StringConcat => l.saturating_add(r),
+        B::Custom(c) if pg_operator_name(c) == "||" => l.saturating_add(r),
+        B::Eq
+        | B::NotEq
+        | B::Lt
+        | B::LtEq
+        | B::Gt
+        | B::GtEq
+        | B::And
+        | B::Or
+        | B::Xor
+        | B::Spaceship
+        | B::PGRegexMatch
+        | B::PGRegexIMatch
+        | B::PGRegexNotMatch
+        | B::PGRegexNotIMatch
+        | B::PGLikeMatch
+        | B::PGILikeMatch
+        | B::PGNotLikeMatch
+        | B::PGNotILikeMatch
+        | B::PGStartsWith
+        | B::PGOverlap
+        | B::AtArrow
+        | B::ArrowAt
+        | B::Question
+        | B::QuestionAnd
+        | B::QuestionPipe
+        | B::AtQuestion
+        | B::AtAt => 1,
+        // a sum has at most one digit more than its larger operand, a product as many digits as
+        // both together, a quotient up to twenty more (its scale); a timestamp or an interval is
+        // already counted as SMALL
+        B::Plus
+        | B::Minus
+        | B::Modulo
+        | B::BitwiseAnd
+        | B::BitwiseOr
+        | B::PGBitwiseXor
+        | B::PGBitwiseShiftLeft
+        | B::PGBitwiseShiftRight => l.max(r).saturating_add(1),
+        B::Divide => l.max(r).saturating_add(SMALL),
+        B::Multiply => l.saturating_add(r),
+        // `numeric ^ numeric` is bounded only by the widest numeric
+        B::PGExp | B::BitwiseXor => NUMERIC_MAX_TEXT.max(l.saturating_add(r)),
+        // JSON access returns part of the left operand, rendered as text at most
+        B::Arrow | B::LongArrow | B::HashArrow | B::HashLongArrow | B::HashMinus => {
+            l.saturating_mul(2).saturating_add(SMALL)
+        }
+        // any other operator: geometric, range, text search, network... none of PostgreSQL's
+        // own grows faster than its operands
+        _ => l.saturating_add(r).saturating_mul(2).saturating_add(SMALL),
+    }
+}
+
+/// A scalar subquery (or `ARRAY(SELECT ..)`): the size of its one value when it has no `FROM`,
+/// otherwise a value computed at run time — from stored data (`Runtime`) or from rows of its own
+/// making (`RowSourced`).
+fn subquery_size(q: &Query, whole: &Expr) -> Result<Sz, String> {
+    if let SetExpr::Select(sel) = q.body.as_ref() {
+        if sel.from.is_empty() && sel.projection.len() == 1 {
+            if let SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } =
+                &sel.projection[0]
+            {
+                return size_of(e);
+            }
+        }
+    }
+    Ok(if is_constant_expr(whole) {
+        Sz::RowSourced
+    } else {
+        Sz::Runtime
+    })
+}
+
+/// The arguments of a call as written, positional or named.
+fn call_args(f: &sqlparser::ast::Function) -> &[FunctionArg] {
+    match &f.args {
+        FunctionArguments::List(l) => l.args.as_slice(),
+        _ => &[],
+    }
+}
+
 /// Every argument expression of a call, positional or named, in the order written.
 fn all_arg_exprs(f: &sqlparser::ast::Function) -> Vec<&Expr> {
-    let FunctionArguments::List(list) = &f.args else {
-        return Vec::new();
-    };
-    list.args
-        .iter()
+    arg_exprs(call_args(f))
+}
+
+fn arg_exprs(args: &[FunctionArg]) -> Vec<&Expr> {
+    args.iter()
         .filter_map(|a| match a {
             FunctionArg::Unnamed(FunctionArgExpr::Expr(e))
             | FunctionArg::Named {
@@ -1632,6 +2101,618 @@ fn all_arg_exprs(f: &sqlparser::ast::Function) -> Vec<&Expr> {
             _ => None,
         })
         .collect()
+}
+
+fn function_size(f: &sqlparser::ast::Function, whole: &Expr) -> Result<Sz, String> {
+    let sub = match &f.args {
+        // `ARRAY(SELECT ..)`
+        FunctionArguments::Subquery(q) => Some(subquery_size(q, whole)?),
+        _ => None,
+    };
+    call_size(&f.name, call_args(f), sub)
+}
+
+/// The size of a call, in an expression or in `FROM`. See `known_call_size` for the list.
+fn call_size(name: &ObjectName, args: &[FunctionArg], sub: Option<Sz>) -> Result<Sz, String> {
+    // an unreadable name is refused by the scanner, with its own message
+    let Some(fname) = last_part_name(name) else {
+        return Ok(Sz::Runtime);
+    };
+    // `f(t.*)`, `count(*)`: a whole row is read from the data
+    if args.iter().any(|a| {
+        matches!(
+            a,
+            FunctionArg::Unnamed(FunctionArgExpr::QualifiedWildcard(_) | FunctionArgExpr::Wildcard)
+                | FunctionArg::Named {
+                    arg: FunctionArgExpr::QualifiedWildcard(_) | FunctionArgExpr::Wildcard,
+                    ..
+                }
+                | FunctionArg::ExprNamed {
+                    arg: FunctionArgExpr::QualifiedWildcard(_) | FunctionArgExpr::Wildcard,
+                    ..
+                }
+        )
+    }) {
+        return Ok(Sz::Runtime);
+    }
+    if AMPLIFIERS.contains(&fname.as_str()) {
+        return amplifier_size(&fname, args);
+    }
+    let mut exprs = arg_exprs(args);
+    // `normalize(s, NFKD)`: the form is a keyword the parser reads as a column name
+    if fname == "normalize" && exprs.len() == 2 {
+        if let Expr::Identifier(i) = exprs[1] {
+            if ["nfc", "nfd", "nfkc", "nfkd"].contains(&i.value.to_lowercase().as_str()) {
+                exprs.pop();
+            }
+        }
+    }
+    // `format('%200000000s', col)` is at least its widths whatever the column holds
+    if fname == "format" {
+        if let Some(widths) = format_floor(&exprs)? {
+            if widths > crate::db::MAX_RESULT_BYTES as u64 {
+                return Ok(Sz::Bytes(widths));
+            }
+        }
+    }
+    let mut parts: Vec<Sz> = exprs.iter().map(|e| size_of(e)).collect::<Result<_, _>>()?;
+    parts.extend(sub);
+    // a call that reads a column is not folded: nothing to size here
+    if parts.contains(&Sz::Runtime) {
+        return Ok(Sz::Runtime);
+    }
+    let row_sourced = parts.contains(&Sz::RowSourced);
+    let sizes: Vec<u64> = parts
+        .iter()
+        .map(|p| match p {
+            Sz::Bytes(b) => *b,
+            _ => 0,
+        })
+        .collect();
+    // grows with the rows it reads, or reads stored data by key: a run-time size, like a column
+    if GROWING_AGGREGATES.contains(&fname.as_str()) || SAFE_DESPITE_FAMILY.contains(&fname.as_str())
+    {
+        return Ok(Sz::Runtime);
+    }
+    let size = match known_call_size(&fname, &exprs, &sizes)? {
+        Some(s) => s,
+        None if operator_allowed(&fname) => sum_of(&sizes).saturating_add(CATALOG_TEXT),
+        // refused by the function rules, with the message that says why
+        None if qualified_function_rejection(name).is_some() => return Ok(Sz::Runtime),
+        None if is_catalog_namespace(&fname) && is_known_read(&fname) => CATALOG_TEXT,
+        None => return Err(unsized_call_refusal(&fname)),
+    };
+    Ok(if row_sourced {
+        Sz::RowSourced
+    } else {
+        Sz::Bytes(sat(size))
+    })
+}
+
+fn unsized_call_refusal(name: &str) -> String {
+    format!(
+        "{name}() is called with constant arguments only, so PostgreSQL may evaluate it while \
+         planning, before any limit here applies — and this server does not know how large its \
+         result can be, so it refuses it (fail-closed). Apply it to a column, or accept it with \
+         MCP_ALLOW_FUNCTIONS={name}"
+    )
+}
+
+/// The built-in functions this server knows a result-size bound for, as a function of the sizes
+/// of their arguments (`b`, in bytes). `None` means: not on the list.
+///
+/// The bounds are deliberately generous upper bounds, not estimates: a case mapping may change a
+/// character's byte length, JSON escaping may turn one byte into six, `to_char` may print seven
+/// digits for one pattern letter. What is NOT here is as deliberate as what is: `jsonb_pretty`
+/// (quadratic in nesting depth), `normalize` and `casefold` (one code point can decompose into
+/// eighteen), `jsonb_path_query_array` (every subtree of the input), and every function whose name
+/// nobody looked up.
+fn known_call_size(name: &str, args: &[&Expr], b: &[u64]) -> Result<Option<u64>, String> {
+    let sum = sum_of(b);
+    let max = max_of(b);
+    let arg = |i: usize| b.get(i).copied().unwrap_or(0);
+    let lin = |k: u64| sum.saturating_mul(k).saturating_add(SMALL);
+    let n = b.len() as u64;
+    Ok(Some(match name {
+        // fixed-width results: a number, a boolean, a timestamp, a hash, an identifier
+        "length"
+        | "char_length"
+        | "character_length"
+        | "octet_length"
+        | "bit_length"
+        | "ascii"
+        | "strpos"
+        | "position"
+        | "starts_with"
+        | "num_nulls"
+        | "num_nonnulls"
+        | "chr"
+        | "to_hex"
+        | "md5"
+        | "sha224"
+        | "sha256"
+        | "sha384"
+        | "sha512"
+        | "crc32"
+        | "crc32c"
+        | "hashtext"
+        | "now"
+        | "current_timestamp"
+        | "current_date"
+        | "current_time"
+        | "localtime"
+        | "localtimestamp"
+        | "statement_timestamp"
+        | "transaction_timestamp"
+        | "clock_timestamp"
+        | "timeofday"
+        | "date_trunc"
+        | "date_part"
+        | "date_bin"
+        | "extract"
+        | "make_date"
+        | "make_time"
+        | "make_timestamp"
+        | "make_timestamptz"
+        | "make_interval"
+        | "age"
+        | "justify_days"
+        | "justify_hours"
+        | "justify_interval"
+        | "isfinite"
+        | "to_timestamp"
+        | "to_date"
+        | "timezone"
+        | "date"
+        | "time"
+        | "timetz"
+        | "timestamp"
+        | "timestamptz"
+        | "interval"
+        | "int2"
+        | "int4"
+        | "int8"
+        | "float4"
+        | "float8"
+        | "bool"
+        | "random"
+        | "random_normal"
+        | "gen_random_uuid"
+        | "uuid_generate_v1"
+        | "uuid_generate_v1mc"
+        | "uuid_generate_v4"
+        | "uuidv4"
+        | "uuidv7"
+        | "uuid_extract_timestamp"
+        | "uuid_extract_version"
+        | "current_database"
+        | "current_schema"
+        | "current_user"
+        | "session_user"
+        | "user"
+        | "current_role"
+        | "current_catalog"
+        | "inet_client_addr"
+        | "inet_client_port"
+        | "inet_server_addr"
+        | "inet_server_port"
+        | "txid_current"
+        | "txid_current_if_assigned"
+        | "txid_status"
+        | "cardinality"
+        | "array_length"
+        | "array_ndims"
+        | "array_lower"
+        | "array_upper"
+        | "array_dims"
+        | "array_position"
+        | "isempty"
+        | "lower_inf"
+        | "upper_inf"
+        | "ts_rank"
+        | "ts_rank_cd"
+        | "json_typeof"
+        | "jsonb_typeof"
+        | "json_array_length"
+        | "jsonb_array_length"
+        | "jsonb_path_exists"
+        | "jsonb_path_match"
+        | "regexp_count"
+        | "regexp_instr"
+        | "regexp_like"
+        | "point"
+        | "to_regclass"
+        | "to_regtype"
+        | "to_regproc"
+        | "to_regprocedure"
+        | "to_regoper"
+        | "to_regoperator"
+        | "to_regnamespace"
+        | "to_regrole"
+        | "to_regcollation"
+        | "to_regtypemod"
+        | "count"
+        | "row_number"
+        | "rank"
+        | "dense_rank"
+        | "percent_rank"
+        | "cume_dist"
+        | "ntile"
+        | "bool_and"
+        | "bool_or"
+        | "every"
+        | "pg_typeof"
+        | "pg_backend_pid"
+        | "pg_size_pretty"
+        | "pg_column_size"
+        | "pg_database_size"
+        | "pg_relation_size"
+        | "pg_total_relation_size"
+        | "pg_table_size"
+        | "pg_indexes_size"
+        | "pg_tablespace_size"
+        | "pg_is_in_recovery"
+        | "pg_postmaster_start_time"
+        | "pg_conf_load_time"
+        | "pg_current_wal_lsn"
+        | "pg_wal_lsn_diff"
+        | "similarity"
+        | "word_similarity"
+        | "strict_word_similarity"
+        | "st_makepoint"
+        | "st_point"
+        | "st_x"
+        | "st_y"
+        | "st_srid"
+        | "st_distance"
+        | "st_dwithin"
+        | "st_intersects"
+        | "st_contains"
+        | "st_within"
+        | "st_area"
+        | "st_length"
+        | "st_npoints"
+        | "st_makeenvelope"
+        | "levenshtein"
+        | "levenshtein_less_equal"
+        | "soundex"
+        | "difference"
+        | "digest"
+        | "hmac"
+        | "crypt"
+        | "gen_salt"
+        | "l2_distance"
+        | "cosine_distance"
+        | "inner_product"
+        | "l1_distance"
+        | "vector_dims"
+        | "vector_norm"
+        | "uuid_generate_v3"
+        | "uuid_generate_v5"
+        | "uuid_nil"
+        | "uuid_ns_dns"
+        | "uuid_ns_url"
+        | "uuid_ns_oid"
+        | "uuid_ns_x500" => SMALL,
+        // pgcrypto caps it at 1024
+        "gen_random_bytes" => 1024,
+        _ if name.starts_with("has_") && name.ends_with("_privilege") => SMALL,
+        // numeric results: about as wide as the widest argument
+        "abs" | "sign" | "ceil" | "ceiling" | "floor" | "round" | "trunc" | "mod" | "div"
+        | "gcd" | "lcm" | "sqrt" | "cbrt" | "ln" | "log" | "log10" | "degrees" | "radians"
+        | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "atan2" | "sind" | "cosd" | "tand"
+        | "asind" | "acosd" | "atand" | "atan2d" | "cot" | "cotd" | "sinh" | "cosh" | "tanh"
+        | "asinh" | "acosh" | "atanh" | "pi" | "scale" | "min_scale" | "trim_scale"
+        | "width_bucket" | "numeric" | "to_number" | "sum" | "avg" | "stddev" | "stddev_pop"
+        | "stddev_samp" | "variance" | "var_pop" | "var_samp" | "corr" | "covar_pop"
+        | "covar_samp" | "regr_avgx" | "regr_avgy" | "regr_count" | "regr_intercept"
+        | "regr_r2" | "regr_slope" | "regr_sxx" | "regr_sxy" | "regr_syy" | "bit_and"
+        | "bit_or" | "bit_xor" | "percentile_cont" => max.saturating_add(SMALL),
+        // bounded only by the widest numeric
+        "power" | "pow" | "exp" | "factorial" => NUMERIC_MAX_TEXT.max(max),
+        // one of the arguments, or a part of them
+        "concat"
+        | "textcat"
+        | "coalesce"
+        | "nullif"
+        | "greatest"
+        | "least"
+        | "btrim"
+        | "ltrim"
+        | "rtrim"
+        | "trim"
+        | "substr"
+        | "substring"
+        | "left"
+        | "right"
+        | "split_part"
+        | "regexp_substr"
+        | "decode"
+        | "unistr"
+        | "to_ascii"
+        | "reverse"
+        | "overlay"
+        | "array_cat"
+        | "array_append"
+        | "array_prepend"
+        | "array_remove"
+        | "array"
+        | "row"
+        | "numrange"
+        | "int4range"
+        | "int8range"
+        | "tsrange"
+        | "tstzrange"
+        | "daterange"
+        | "jsonb_set"
+        | "jsonb_set_lax"
+        | "jsonb_insert"
+        | "jsonb_strip_nulls"
+        | "json_strip_nulls"
+        | "jsonb_path_query_first"
+        | "text"
+        | "varchar"
+        | "bpchar"
+        | "name"
+        | "min"
+        | "max"
+        | "any_value"
+        | "mode"
+        | "percentile_disc"
+        | "first_value"
+        | "last_value"
+        | "nth_value"
+        | "lag"
+        | "lead"
+        | "st_setsrid"
+        | "st_transform"
+        | "unnest"
+        | "generate_subscripts"
+        | "metaphone"
+        | "dmetaphone"
+        | "dmetaphone_alt" => lin(1),
+        "generate_series" => max.saturating_add(SMALL),
+        // case mapping and quoting: at most about twice the input
+        "upper"
+        | "lower"
+        | "initcap"
+        | "quote_ident"
+        | "quote_literal"
+        | "quote_nullable"
+        | "jsonb_extract_path"
+        | "jsonb_extract_path_text"
+        | "json_extract_path"
+        | "json_extract_path_text"
+        | "jsonb_each"
+        | "jsonb_each_text"
+        | "json_each"
+        | "json_each_text"
+        | "jsonb_array_elements"
+        | "jsonb_array_elements_text"
+        | "json_array_elements"
+        | "json_array_elements_text"
+        | "jsonb_object_keys"
+        | "json_object_keys"
+        | "jsonb_to_record"
+        | "jsonb_to_recordset"
+        | "json_to_record"
+        | "json_to_recordset"
+        | "jsonb_populate_record"
+        | "jsonb_populate_recordset"
+        | "json_populate_record"
+        | "json_populate_recordset"
+        | "jsonb_path_query"
+        | "pgp_sym_encrypt"
+        | "pgp_sym_decrypt"
+        | "pgp_pub_encrypt"
+        | "pgp_pub_decrypt"
+        | "armor"
+        | "dearmor"
+        | "encrypt"
+        | "decrypt"
+        | "encrypt_iv"
+        | "decrypt_iv" => lin(2),
+        // encodings: hex doubles, escape quadruples, an encoding conversion at most quadruples
+        "encode" | "convert" | "convert_to" | "convert_from" | "unaccent" | "st_astext"
+        | "st_asewkt" | "st_asgeojson" | "st_asbinary" => lin(4),
+        // JSON: escaping turns one byte into at most six (`\u0001`)
+        "to_json" | "to_jsonb" | "json_build_object" | "jsonb_build_object"
+        | "json_build_array" | "jsonb_build_array" | "json_object" | "jsonb_object"
+        | "row_to_json" | "array_to_json" | "json_scalar" => {
+            lin(6).saturating_add(16u64.saturating_mul(n))
+        }
+        // text to structure: every character can become an element or a lexeme with positions
+        "to_tsvector"
+        | "to_tsquery"
+        | "plainto_tsquery"
+        | "phraseto_tsquery"
+        | "websearch_to_tsquery"
+        | "setweight"
+        | "strip"
+        | "string_to_array"
+        | "regexp_split_to_array"
+        | "regexp_match"
+        | "regexp_matches"
+        | "regexp_split_to_table"
+        | "string_to_table"
+        | "parse_ident"
+        | "array_positions"
+        | "show_trgm"
+        | "st_geomfromtext"
+        | "st_geogfromtext"
+        | "st_geomfromewkt"
+        | "st_geomfromgeojson" => lin(8),
+        // server state, not chosen by the caller
+        "version" => 1024,
+        "current_setting" | "current_schemas" => SERVER_TEXT.saturating_add(sum),
+        "current_query" => MAX_SQL_LEN as u64,
+        "obj_description" | "col_description" | "shobj_description" | "format_type" => CATALOG_TEXT,
+        // translate(s, from, to): one character for one, each at most four bytes
+        "translate" => arg(0).saturating_mul(4).saturating_add(SMALL),
+        // concat_ws(sep, a, b, ...): the separator between every pair
+        "concat_ws" => arg(0)
+            .saturating_mul(n.saturating_sub(2))
+            .saturating_add(sum_of(b.get(1..).unwrap_or(&[]))),
+        // regexp_replace(s, pattern, replacement ..): at most one match per position, each
+        // replaced by the replacement, whose `\N` references can each bring a whole match back
+        // ts_headline([config,] document, query [, options]): the document, with the start and
+        // stop markers (from the options, `<b>`/`</b>` by default) around every word at most
+        "ts_headline" => {
+            max.saturating_add(max.saturating_mul(sum.saturating_sub(max).saturating_add(8)))
+        }
+        "regexp_replace" => {
+            let (s, rep) = (arg(0), arg(2));
+            s.saturating_add(s.saturating_add(1).saturating_mul(rep))
+                .saturating_add(rep.saturating_mul(s) / 2)
+        }
+        // to_char(value, pattern): one pattern letter prints at most about eight characters
+        "to_char" => arg(0)
+            .saturating_add(arg(1).saturating_mul(8))
+            .saturating_add(SMALL),
+        // array_to_string(array, sep [, null]): a separator (or the null text) per element, and
+        // there are no more elements than bytes
+        "array_to_string" => {
+            let a = arg(0);
+            a.saturating_add(a.saturating_mul(arg(1).saturating_add(arg(2))))
+        }
+        "format" => match format_size(args, b, false)? {
+            Some(s) => s,
+            None => return Ok(None),
+        },
+        _ => return Ok(None),
+    }))
+}
+
+/// The size of `format(fmt, args..)`: the format string's own text, plus for each conversion the
+/// larger of its width and its argument (`%I` and `%L` quote, so twice the argument). Widths are
+/// read from the string and from `*` arguments; a constant width this cannot evaluate, or a format
+/// string that is constant but not a literal it can read, is refused. With `floor`, arguments that
+/// read a column count as empty, and `None` means a width itself comes from a column.
+fn format_size(args: &[&Expr], b: &[u64], floor: bool) -> Result<Option<u64>, String> {
+    let Some(fmt) = args.first() else {
+        return Ok(Some(0));
+    };
+    let texts = literal_texts(fmt);
+    if texts.is_empty() {
+        if floor {
+            return Ok(None);
+        }
+        return Err(format!(
+            "format() with a format string it cannot read (`{fmt}`) — widths in it are folded \
+             while planning, and this server refuses a format it cannot size (write it as a \
+             string literal)"
+        ));
+    }
+    let mut worst = 0u64;
+    for t in &texts {
+        match format_text_size(t, &args[1..], b.get(1..).unwrap_or(&[]))? {
+            Some(s) => worst = worst.max(s),
+            None => return Ok(None),
+        }
+    }
+    Ok(Some(worst))
+}
+
+/// `format_size` for a call that may read columns: the bytes its widths alone guarantee.
+fn format_floor(args: &[&Expr]) -> Result<Option<u64>, String> {
+    if args.is_empty() || !is_constant_expr(args[0]) {
+        return Ok(None);
+    }
+    let zeros = vec![0u64; args.len()];
+    format_size(args, &zeros, true)
+}
+
+fn format_text_size(fmt: &str, args: &[&Expr], sizes: &[u64]) -> Result<Option<u64>, String> {
+    let c: Vec<char> = fmt.chars().collect();
+    let digits = |i: &mut usize| -> Option<u64> {
+        let start = *i;
+        let mut v: u64 = 0;
+        while *i < c.len() && c[*i].is_ascii_digit() {
+            v = v
+                .saturating_mul(10)
+                .saturating_add(c[*i] as u64 - '0' as u64);
+            *i += 1;
+        }
+        (*i > start).then_some(v)
+    };
+    let mut total: u64 = 0;
+    let mut next = 0usize; // the next argument a conversion without a position takes (0-based)
+    let mut i = 0;
+    while i < c.len() {
+        if c[i] != '%' {
+            total = total.saturating_add(c[i].len_utf8() as u64);
+            i += 1;
+            continue;
+        }
+        i += 1;
+        if i < c.len() && c[i] == '%' {
+            total = total.saturating_add(1);
+            i += 1;
+            continue;
+        }
+        // %[position$][flags][width]type
+        let mut position = None;
+        let save = i;
+        if let Some(p) = digits(&mut i) {
+            if i < c.len() && c[i] == '$' {
+                position = Some(p);
+                i += 1;
+            } else {
+                i = save;
+            }
+        }
+        while i < c.len() && c[i] == '-' {
+            i += 1;
+        }
+        let mut width: u64 = 0;
+        if i < c.len() && c[i] == '*' {
+            i += 1;
+            let save = i;
+            let mut idx = next;
+            if let Some(p) = digits(&mut i) {
+                if i < c.len() && c[i] == '$' {
+                    idx = (p as usize).saturating_sub(1);
+                    i += 1;
+                } else {
+                    i = save;
+                }
+            }
+            next = idx + 1;
+            if let Some(w) = args.get(idx) {
+                match const_number(w)? {
+                    Num::Val(v) => width = bytes_of(v.abs()),
+                    Num::Runtime => return Ok(None),
+                    Num::Unknown => {
+                        return Err(format!(
+                            "format() with a width it cannot evaluate (`{w}`) — a constant width \
+                             is folded while planning, and this server refuses one it cannot \
+                             size (write the width as a plain number)"
+                        ))
+                    }
+                }
+            }
+        } else if let Some(w) = digits(&mut i) {
+            width = w;
+        }
+        let Some(&ty) = c.get(i) else {
+            break; // PostgreSQL refuses an unterminated conversion
+        };
+        i += 1;
+        let idx = match position {
+            Some(p) => (p as usize).saturating_sub(1),
+            None => next,
+        };
+        next = idx + 1;
+        let a = sizes.get(idx).copied().unwrap_or(0);
+        let piece = match ty {
+            's' => a,
+            // quoting doubles every quote and adds the quotes (and an E prefix)
+            'I' | 'L' => a.saturating_mul(2).saturating_add(3),
+            _ => break, // PostgreSQL refuses an unknown conversion
+        };
+        total = total.saturating_add(piece.max(width));
+    }
+    Ok(Some(sat(total)))
 }
 
 fn amplifier_refusal(name: &str, why: &str) -> String {
@@ -1654,33 +2735,33 @@ fn amplifier_count(name: &str, e: &Expr) -> Result<Option<f64>, String> {
     }
 }
 
-fn amplifier_size(name: &str, f: &sqlparser::ast::Function) -> Result<Sz, String> {
-    let FunctionArguments::List(list) = &f.args else {
-        return Ok(Sz::Unknown);
-    };
+fn amplifier_size(name: &str, list: &[FunctionArg]) -> Result<Sz, String> {
     let mut args = Vec::new();
-    for a in &list.args {
+    for a in list {
         match a {
             FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => args.push(e),
-            FunctionArg::Unnamed(_) => return Ok(Sz::Unknown),
+            FunctionArg::Unnamed(_) => return Err(unsized_call_refusal(name)),
             // PostgreSQL's own amplifiers take no named arguments, but a same-named function in
             // another schema might; nothing here can say which argument is the count.
             FunctionArg::Named { .. } | FunctionArg::ExprNamed { .. } => {
-                if all_arg_exprs(f).iter().all(|e| !is_constant_expr(e)) {
+                if arg_exprs(list).iter().all(|e| !is_constant_expr(e)) {
                     return Ok(Sz::Runtime);
                 }
                 return Err(amplifier_refusal(name, "named arguments"));
             }
         }
     }
-    // a unit whose size cannot be read still costs at least one byte when it is constant: the
-    // planner folds it either way (`repeat(chr(120), n)`)
+    // a unit that reads a column is not folded; one made at run time from constant rows is not
+    // sized, and multiplying it is refused
     let unit = |e: &Expr| -> Result<Option<u64>, String> {
-        Ok(match size_of(e)? {
-            Sz::Bytes(b) => Some(b.max(1)),
-            Sz::Unknown => Some(1),
-            Sz::Runtime => None,
-        })
+        match size_of(e)? {
+            Sz::Bytes(b) => Ok(Some(b.max(1))),
+            Sz::Runtime => Ok(None),
+            Sz::RowSourced => Err(amplifier_refusal(
+                name,
+                &format!("a value it cannot size (`{e}`)"),
+            )),
+        }
     };
     Ok(match (name, args.as_slice()) {
         // repeat(text, n) -> len(text) * n
@@ -1694,6 +2775,10 @@ fn amplifier_size(name: &str, f: &sqlparser::ast::Function) -> Result<Sz, String
         // lpad/rpad(text, n [, fill]) -> n characters of up to 4 bytes each, whatever the text is
         ("lpad", [s, n]) | ("rpad", [s, n]) | ("lpad", [s, n, _]) | ("rpad", [s, n, _]) => {
             let count = amplifier_count(name, n)?;
+            unit(s)?;
+            if let Some(fill) = args.get(2) {
+                unit(fill)?;
+            }
             let width = match args.get(2) {
                 None => 1,
                 Some(fill) => match fill {
@@ -1703,9 +2788,9 @@ fn amplifier_size(name: &str, f: &sqlparser::ast::Function) -> Result<Sz, String
                     _ => 4,
                 },
             };
-            match (count, is_constant_expr(s)) {
-                (Some(c), true) => Sz::Bytes(bytes_of(c.round() * width as f64)),
-                _ => Sz::Runtime,
+            match count {
+                Some(c) => Sz::Bytes(bytes_of(c.round() * width as f64)),
+                None => Sz::Runtime,
             }
         }
         // array_fill(value, ARRAY[d1, d2..] [, lower bounds]) -> d1 * d2 * .. elements
@@ -1737,49 +2822,308 @@ fn amplifier_size(name: &str, f: &sqlparser::ast::Function) -> Result<Sz, String
             Sz::Bytes(bytes_of(n * elem as f64))
         }
         // replace(text, from, to) -> at most len(text) * len(to)
-        ("replace", [s, _, to]) => match (size_of(s)?, size_of(to)?) {
-            (Sz::Bytes(a), Sz::Bytes(b)) => Sz::Bytes(a.saturating_mul(b.max(1)).min(SIZE_CAP)),
-            (Sz::Runtime, _) | (_, Sz::Runtime) => Sz::Runtime,
-            _ => Sz::Unknown,
-        },
-        // another arity: not PostgreSQL's function, sized like any unknown constant call
-        _ if is_constant_expr(&Expr::Function(f.clone())) => Sz::Unknown,
-        _ => Sz::Runtime,
+        ("replace", [s, from, to]) => {
+            if matches!(size_of(from)?, Sz::Runtime) {
+                return Ok(Sz::Runtime);
+            }
+            match (unit(s)?, unit(to)?) {
+                (Some(a), Some(b)) => Sz::Bytes(sat(a.saturating_mul(b))),
+                _ => Sz::Runtime,
+            }
+        }
+        // another arity: not PostgreSQL's function
+        _ if arg_exprs(list).iter().any(|e| !is_constant_expr(e)) => Sz::Runtime,
+        _ => return Err(unsized_call_refusal(name)),
     })
 }
 
-/// True when an expression reads no column and no parameter, i.e. PostgreSQL can fold it at plan
-/// time (or, for a scalar subquery, compute it once before the first row).
+/// True when an expression reads no column, no parameter and no stored relation, i.e. PostgreSQL
+/// can fold it at plan time (or, for a subquery over rows of its own making, compute it from
+/// constants alone before the first row).
 ///
 /// This is the whole distinction the size estimate rests on. `repeat('x', 100000000)` is folded
 /// before the query runs and costs the backend the full result; `repeat(col, 100000000)` cannot be
 /// folded at all, because `col` is not known until execution, so the planner does not build it.
+///
+/// An array subscript or a field of a constant is constant (`(ARRAY[200000000])[1]`, R-N2 of the
+/// 0.1.13 review), and so is a subquery that reads no stored relation and refers to nothing
+/// outside itself (`(SELECT max(g) FROM generate_series(200000000, 200000000) g)`).
 fn is_constant_expr(expr: &Expr) -> bool {
-    struct HasColumn(bool);
+    struct HasColumn {
+        found: bool,
+        // nesting depth inside a subquery already known to be constant
+        skip: usize,
+        stack: Vec<bool>,
+    }
     impl Visitor for HasColumn {
         type Break = ();
+        fn pre_visit_query(&mut self, q: &Query) -> ControlFlow<()> {
+            let s = self.skip > 0 || query_rows_are_constant(q);
+            self.stack.push(s);
+            if s {
+                self.skip += 1;
+            }
+            ControlFlow::Continue(())
+        }
+        fn post_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
+            if self.stack.pop() == Some(true) {
+                self.skip -= 1;
+            }
+            ControlFlow::Continue(())
+        }
         fn pre_visit_expr(&mut self, e: &Expr) -> ControlFlow<()> {
+            if self.skip > 0 {
+                return ControlFlow::Continue(());
+            }
             let reads = match e {
                 Expr::Identifier(_) | Expr::CompoundIdentifier(_) => true,
-                Expr::CompoundFieldAccess { .. } => true,
                 Expr::Value(v) => matches!(v.value, Value::Placeholder(_)),
                 _ => false,
             };
             if reads {
-                self.0 = true;
+                self.found = true;
                 return ControlFlow::Break(());
             }
             ControlFlow::Continue(())
         }
         fn pre_visit_relation(&mut self, _: &ObjectName) -> ControlFlow<()> {
+            if self.skip > 0 {
+                return ControlFlow::Continue(());
+            }
             // a subquery reading a table is not a constant
-            self.0 = true;
+            self.found = true;
             ControlFlow::Break(())
         }
     }
-    let mut h = HasColumn(false);
+    let mut h = HasColumn {
+        found: false,
+        skip: 0,
+        stack: Vec::new(),
+    };
     let _ = expr.visit(&mut h);
-    !h.0
+    !h.found
+}
+
+thread_local! {
+    /// The CTEs of the statement being validated whose rows are built from constants alone, with
+    /// the column names they expose. Set by `validate_readonly` for the duration of one scan.
+    static CONSTANT_CTES: std::cell::RefCell<std::collections::HashMap<String, Vec<String>>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// Records the constant CTEs of a statement for `query_rows_are_constant` and turns on the size
+/// memo for one scan; forgets both when dropped.
+struct ConstantCteScope;
+
+impl ConstantCteScope {
+    fn enter(stmt: &Statement) -> Self {
+        #[derive(Default)]
+        struct Ctes(Vec<(String, Query, Vec<String>)>);
+        impl Visitor for Ctes {
+            type Break = ();
+            fn pre_visit_query(&mut self, q: &Query) -> ControlFlow<()> {
+                if let Some(with) = &q.with {
+                    for c in &with.cte_tables {
+                        let mut cols: Vec<String> = c
+                            .alias
+                            .columns
+                            .iter()
+                            .map(|d| d.name.value.to_lowercase())
+                            .collect();
+                        output_names(&c.query.body, true, &mut cols);
+                        self.0
+                            .push((c.alias.name.value.to_lowercase(), (*c.query).clone(), cols));
+                    }
+                }
+                ControlFlow::Continue(())
+            }
+        }
+        let mut ctes = Ctes::default();
+        let _ = stmt.visit(&mut ctes);
+        // start from "all constant" and strike out until nothing changes: a CTE that reads a
+        // stored relation, or a CTE that is not constant, is not constant
+        SIZE_MEMO.with(|m| *m.borrow_mut() = Some(std::collections::HashMap::new()));
+        CONSTANT_CTES.with(|m| {
+            let mut m = m.borrow_mut();
+            m.clear();
+            for (n, _, cols) in &ctes.0 {
+                m.insert(n.clone(), cols.clone());
+            }
+        });
+        loop {
+            let mut changed = false;
+            for (n, q, _) in &ctes.0 {
+                let present = CONSTANT_CTES.with(|m| m.borrow().contains_key(n));
+                if present && !query_rows_are_constant(q) {
+                    CONSTANT_CTES.with(|m| m.borrow_mut().remove(n));
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        ConstantCteScope
+    }
+}
+
+impl Drop for ConstantCteScope {
+    fn drop(&mut self) {
+        SIZE_MEMO.with(|m| *m.borrow_mut() = None);
+        CONSTANT_CTES.with(|m| m.borrow_mut().clear());
+    }
+}
+
+/// The names a query body exposes as columns: aliases, the `columnN` names of a `VALUES` list,
+/// and with `refs` also plain column references (the columns a CTE hands on). Without `refs` a
+/// plain reference is not a definition: `(SELECT x FROM generate_series(1, 2) g)` reads an outer `x`.
+fn output_names(se: &SetExpr, refs: bool, out: &mut Vec<String>) {
+    match se {
+        SetExpr::Select(s) => {
+            for item in &s.projection {
+                match item {
+                    SelectItem::ExprWithAlias { alias, .. } => out.push(alias.value.to_lowercase()),
+                    SelectItem::UnnamedExpr(Expr::Identifier(i)) if refs => {
+                        out.push(i.value.to_lowercase())
+                    }
+                    SelectItem::UnnamedExpr(Expr::CompoundIdentifier(v)) if refs => {
+                        if let Some(i) = v.last() {
+                            out.push(i.value.to_lowercase())
+                        }
+                    }
+                    SelectItem::UnnamedExpr(Expr::Function(f)) => {
+                        if let Some(n) = last_part_name(&f.name) {
+                            out.push(n)
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        SetExpr::Values(v) => {
+            let width = v.rows.iter().map(|r| r.len()).max().unwrap_or(0);
+            for i in 1..=width {
+                out.push(format!("column{i}"));
+            }
+        }
+        SetExpr::Query(q) => output_names(&q.body, refs, out),
+        SetExpr::SetOperation { left, right, .. } => {
+            output_names(left, refs, out);
+            output_names(right, refs, out);
+        }
+        _ => {}
+    }
+}
+
+/// True when every row of a query is built from constants: no stored relation (a CTE counts only
+/// when it is itself constant), no parameter, and no reference to anything it does not define
+/// itself — a reference to an outer query makes it correlated, so its value depends on that row.
+fn query_rows_are_constant(q: &Query) -> bool {
+    #[derive(Default)]
+    struct Scan {
+        stored: bool,
+        locals: std::collections::HashSet<String>,
+        refs: Vec<String>,
+    }
+    impl Scan {
+        fn alias(&mut self, a: &Option<TableAlias>) {
+            if let Some(a) = a {
+                self.locals.insert(a.name.value.to_lowercase());
+                for c in &a.columns {
+                    self.locals.insert(c.name.value.to_lowercase());
+                }
+            }
+        }
+    }
+    impl Visitor for Scan {
+        type Break = ();
+        fn pre_visit_query(&mut self, q: &Query) -> ControlFlow<()> {
+            let mut names = Vec::new();
+            output_names(&q.body, false, &mut names);
+            self.locals.extend(names);
+            if let Some(with) = &q.with {
+                for c in &with.cte_tables {
+                    self.locals.insert(c.alias.name.value.to_lowercase());
+                }
+            }
+            ControlFlow::Continue(())
+        }
+        fn pre_visit_table_factor(&mut self, tf: &TableFactor) -> ControlFlow<()> {
+            match tf {
+                TableFactor::Table {
+                    name,
+                    args: None,
+                    alias,
+                    ..
+                } => {
+                    let cte = match name.0.as_slice() {
+                        [one] => one.as_ident().and_then(|i| {
+                            let n = i.value.to_lowercase();
+                            CONSTANT_CTES.with(|m| m.borrow().get(&n).cloned().map(|c| (n, c)))
+                        }),
+                        _ => None,
+                    };
+                    match cte {
+                        Some((n, cols)) => {
+                            self.locals.insert(n);
+                            self.locals.extend(cols);
+                        }
+                        None => {
+                            self.stored = true;
+                            return ControlFlow::Break(());
+                        }
+                    }
+                    self.alias(alias);
+                }
+                TableFactor::Table {
+                    name,
+                    args: Some(_),
+                    alias,
+                    ..
+                }
+                | TableFactor::Function { name, alias, .. } => {
+                    if let Some(n) = last_part_name(name) {
+                        self.locals.insert(n);
+                    }
+                    self.alias(alias);
+                }
+                TableFactor::UNNEST { alias, .. } => {
+                    self.locals.insert("unnest".into());
+                    self.alias(alias);
+                }
+                TableFactor::Derived { alias, .. }
+                | TableFactor::TableFunction { alias, .. }
+                | TableFactor::NestedJoin { alias, .. }
+                | TableFactor::JsonTable { alias, .. }
+                | TableFactor::XmlTable { alias, .. } => self.alias(alias),
+                // syntax PostgreSQL does not have; the scanner refuses it
+                _ => {
+                    self.stored = true;
+                    return ControlFlow::Break(());
+                }
+            }
+            ControlFlow::Continue(())
+        }
+        fn pre_visit_expr(&mut self, e: &Expr) -> ControlFlow<()> {
+            match e {
+                Expr::Identifier(i) => self.refs.push(i.value.to_lowercase()),
+                Expr::CompoundIdentifier(v) => {
+                    if let Some(i) = v.first() {
+                        self.refs.push(i.value.to_lowercase())
+                    }
+                }
+                Expr::Value(v) if matches!(v.value, Value::Placeholder(_)) => {
+                    self.stored = true;
+                    return ControlFlow::Break(());
+                }
+                _ => {}
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let mut s = Scan::default();
+    let _ = q.visit(&mut s);
+    !s.stored && s.refs.iter().all(|r| s.locals.contains(r))
 }
 
 /// The value of a numeric literal in every spelling PostgreSQL reads: `100000000`,
@@ -1935,11 +3279,39 @@ fn const_number(expr: &Expr) -> Result<Num, String> {
                     match size_of(args[0])? {
                         Sz::Bytes(b) => Num::Val(b as f64),
                         Sz::Runtime => Num::Runtime,
-                        Sz::Unknown => Num::Unknown,
+                        Sz::RowSourced => Num::Unknown,
                     }
                 }
-                _ if is_constant_expr(expr) => Num::Unknown,
+                _ if vals.contains(&Num::Unknown) || is_constant_expr(expr) => Num::Unknown,
                 _ => Num::Runtime,
+            }
+        }
+        // `(ARRAY[200000000])[1]`: an element of a constant array is that element
+        Expr::CompoundFieldAccess { root, access_chain } => {
+            use sqlparser::ast::{AccessExpr, Subscript};
+            if !is_constant_expr(expr) {
+                return Ok(Num::Runtime);
+            }
+            let mut r: &Expr = root;
+            while let Expr::Nested(i) | Expr::Cast { expr: i, .. } = r {
+                r = i.as_ref();
+            }
+            match (r, access_chain.as_slice()) {
+                (Expr::Array(arr), [AccessExpr::Subscript(Subscript::Index { index })]) => {
+                    match const_number(index)? {
+                        Num::Val(i) => {
+                            let i = i.round();
+                            if i >= 1.0 && i <= arr.elem.len() as f64 {
+                                const_number(&arr.elem[i as usize - 1])?
+                            } else {
+                                // out of range is NULL
+                                Num::Val(0.0)
+                            }
+                        }
+                        other => other,
+                    }
+                }
+                _ => Num::Unknown,
             }
         }
         // `(SELECT 200000000)` is computed once, before the first row: constant for this purpose
@@ -3020,7 +4392,9 @@ mod tests {
         // Homoglyphs are NOT covered and deliberately so: a Cyrillic 'е' is visible, it is a
         // different letter, and PostgreSQL resolves `sеtval` to nothing at all. Filtering by
         // appearance is not a boundary; the database's own name resolution is.
-        assert!(validate_readonly("SELECT s\u{0435}tval('s', 1)").is_ok());
+        // (Over a column: with constant arguments only, an unknown function is refused because its
+        // result size is unknown, which is a different rule.)
+        assert!(validate_readonly("SELECT s\u{0435}tval(name, 1) FROM t").is_ok());
     }
 
     #[test]
@@ -3794,9 +5168,11 @@ mod extension_schema_tests {
     #[test]
     fn a_similar_name_is_not_a_denied_schema() {
         for sql in [
-            "SELECT crony.schedule('a')",
+            // over a column: a user function with constant arguments only is refused for another
+            // reason (its result size is unknown, see `known_call_size`)
+            "SELECT crony.schedule(name) FROM t",
             "SELECT * FROM cronjobs",
-            "SELECT repacked.f(1)",
+            "SELECT repacked.f(id) FROM t",
         ] {
             v(sql).unwrap_or_else(|e| panic!("{sql} should pass, got: {e}"));
         }
@@ -3824,6 +5200,7 @@ mod join_oracle_tests {
             row_refs: std::collections::HashSet::new(),
             evasion: None,
             oversized: None,
+            folded: FoldedTotal::default(),
         };
         // `is_redacted` still consults the environment, so the column under test is compared
         // directly here rather than through it.
@@ -3910,6 +5287,7 @@ mod join_oracle_tests {
             row_refs: std::collections::HashSet::new(),
             evasion: None,
             oversized: None,
+            folded: FoldedTotal::default(),
         };
         let _ = ast[0].visit(&mut scanner);
         scanner.evasion.or(scanner.hit)
@@ -4073,6 +5451,7 @@ mod join_oracle_tests {
             row_refs: c.names,
             evasion: None,
             oversized: None,
+            folded: FoldedTotal::default(),
         };
         let _ = ast[0].visit(&mut scanner);
         assert!(
@@ -4102,6 +5481,7 @@ mod join_oracle_tests {
                 row_refs: std::collections::HashSet::new(),
                 evasion: None,
                 oversized: None,
+                folded: FoldedTotal::default(),
             };
             let _ = ast[0].visit(&mut scanner);
             assert!(scanner.evasion.is_none(), "{sql} -> {:?}", scanner.evasion);
@@ -4208,6 +5588,101 @@ mod folded_constant_tests {
         assert!(!e.contains("non-read-only"), "{e}");
         assert!(e.contains("planning"), "{e}");
         assert!(v("DROP TABLE t").unwrap_err().contains("non-read-only"));
+    }
+
+    /// The N2 list of the 0.1.13 review: each of these built about 200 MB in a PostgreSQL 17
+    /// backend through 0.1.13, plus the shapes found while closing it (a call in `FROM`, a unit
+    /// behind `CASE`, a scalar subquery, `substring` or `trim`, a count from `VALUES` or a CTE).
+    #[test]
+    fn constant_folding_is_refused_as_a_class() {
+        for sql in [
+            "SELECT length(format('%200000000s', 'x'))",
+            "SELECT length(format('%*s', 200000000, 'x'))",
+            "SELECT length(format('%-200000000s', 'x'))",
+            "SELECT length(format('%1$200000000s', 'x'))",
+            "SELECT format(E'\\x25200000000s', 'x')",
+            "SELECT format('%' || '200000000s', 'x')",
+            "SELECT format('%*2$s', 'x', 200000000)",
+            "SELECT format('%200000000s', name) FROM t",
+            "SELECT length(regexp_replace(repeat('x', 5000), 'x', repeat('y', 5000), 'g'))",
+            "SELECT length(regexp_replace(repeat('x', 10000), '', repeat('y', 10000), 'g'))",
+            "SELECT length(repeat('x', (ARRAY[200000000])[1]))",
+            "SELECT length(repeat('x', (SELECT max(g) FROM generate_series(200000000,200000000) g)))",
+            "SELECT length(repeat(format('%1000s', 'x'), 200000))",
+            "SELECT length(repeat(md5('x'), 7000000))",
+            "SELECT length(repeat(version(), 1000000))",
+            "SELECT length(repeat(overlay(repeat('x', 5000) placing repeat('y', 5000) from 1), 20000))",
+            "SELECT length(concat_ws(repeat('x', 4000000), 'a', 'b', 'c', 'd'))",
+            "SELECT to_char(now(), repeat('J', 2000000))",
+            "SELECT length(r) FROM repeat('x', 200000000) r",
+            "SELECT * FROM LATERAL format('%200000000s', 'x') r",
+            "SELECT length(repeat(CASE WHEN true THEN repeat('x', 5000000) END, 40))",
+            "SELECT length(repeat((SELECT repeat('x', 5000000)), 40))",
+            "SELECT length(repeat(substring(repeat('x', 5000000) from 1), 40))",
+            "SELECT length(repeat(trim(repeat('x', 5000000)), 40))",
+            "WITH c AS (SELECT 200000000 AS n) SELECT length(repeat('x', (SELECT n FROM c)))",
+            "SELECT repeat('x', (SELECT n FROM (VALUES (200000000)) v(n)))",
+            "SELECT repeat('1e131071'::numeric::text, 100)",
+            "SELECT repeat('x'::char(1000000)::text, 100)",
+            "SELECT repeat('x', 8000000), repeat('x', 8000000), repeat('x', 8000000), \
+             repeat('x', 8000000), repeat('x', 8000000)",
+        ] {
+            v(sql).expect_err(sql);
+        }
+    }
+
+    /// Fail-closed: a call with constant arguments only is sized from a list, and one that is not
+    /// on it is refused by name — `jsonb_pretty` grows with the square of the nesting depth.
+    #[test]
+    fn an_unknown_function_over_constants_is_refused_by_name() {
+        for (sql, name) in [
+            (
+                "SELECT repeat(jsonb_pretty('[[[[1]]]]'), 40)",
+                "jsonb_pretty",
+            ),
+            ("SELECT normalize('x', NFKD)", "normalize"),
+            ("SELECT my_func(1)", "my_func"),
+            ("SELECT public.my_func()", "my_func"),
+        ] {
+            let e = v(sql).expect_err(sql);
+            assert!(
+                e.contains(&format!("{name}()")) && e.contains("fail-closed"),
+                "{sql} -> {e}"
+            );
+        }
+    }
+
+    /// The look-alikes over columns stay allowed: a call that reads a column is not folded, and
+    /// ordinary constants are on the list.
+    #[test]
+    fn the_same_shapes_over_columns_are_untouched() {
+        for sql in [
+            "SELECT format('%s-%s', name, id) FROM t",
+            "SELECT format('%-10s|', name) FROM t",
+            "SELECT regexp_replace(name, 'a', 'b', 'g') FROM t",
+            "SELECT translate(name, 'ab', 'xy') FROM t",
+            "SELECT overlay(name placing 'x' from 1) FROM t",
+            "SELECT concat_ws(',', name, id) FROM t",
+            "SELECT to_char(ts, 'YYYY-MM-DD') FROM t",
+            "SELECT repeat(md5(name), 2) FROM t",
+            "SELECT arr[1] FROM t",
+            "SELECT repeat('-', (SELECT max(id) FROM t))",
+            "SELECT my_func(id) FROM t",
+            "SELECT jsonb_pretty(data) FROM t",
+            "SELECT normalize(name, NFC) FROM t",
+            "SELECT ssn(t.*) FROM t",
+            "SELECT * FROM t WHERE created_at > now() - interval '7 days'",
+            "SELECT format('%s', 'x'), md5('x'), version(), current_setting('TimeZone')",
+            "SELECT (ARRAY[1,2,3])[2], (SELECT max(g) FROM generate_series(1, 10) g)",
+            "SELECT * FROM generate_series(1, 10) g",
+            "SELECT pg_size_pretty(pg_database_size(current_database()))",
+            "SELECT to_tsvector('english', 'a b') @@ to_tsquery('a')",
+            "SELECT repeat('x', 5000000)",
+            "SELECT * FROM unnest(ARRAY[1, 2]) WITH ORDINALITY AS u(x, n)",
+            "SELECT * FROM jsonb_to_recordset('[{\"a\":1}]') AS x(a int)",
+        ] {
+            v(sql).unwrap_or_else(|e| panic!("{sql} should pass, got: {e}"));
+        }
     }
 }
 

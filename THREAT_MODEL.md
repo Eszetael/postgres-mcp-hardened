@@ -181,6 +181,27 @@ server checks each one rather than assuming it.
   rather than by function name, is planned for 0.1.14; until then the memory limit below is what
   bounds it.
 
+  **Status in 0.1.14: closed for plan-time folding, fail-closed; run-time growth stays open.** In an
+  expression that reads no column, no parameter and no stored relation, every node is now sized, and
+  a function call is sized only when it is on a list with a known upper bound on its result as a
+  function of its arguments' sizes (`format` reads its widths, `*` widths included; `regexp_replace`,
+  `translate`, `overlay`, `concat_ws`, `to_char` and the JSON builders have bounds; `md5`,
+  `version()` and the other fixed-width calls have their width). A call that is not on the list is
+  refused by name (`MCP_ALLOW_FUNCTIONS` accepts it). An array subscript of a constant array is
+  evaluated, a count from a subquery over `generate_series`, `VALUES` or a constant CTE is refused
+  unless it can be evaluated, calls in `FROM` are sized like calls in the select list, `char(n)`,
+  `bit(n)` and exponent literals (`'1e131071'`) count what they expand to, and the constants of one
+  statement are also added up (every intermediate value, at most 32 MB). Each N2 query of the 0.1.13
+  review is refused before it reaches the database; three of them were measured on PostgreSQL 17
+  (container memory 32 MB at rest): 400, 425 and 302 MB on 0.1.13, unchanged at 32 MB with 0.1.14.
+  The bounds are upper bounds for PostgreSQL's built-ins as documented; a cast is counted as its
+  operand, which can be up to about twice short for `bytea` shown as hex.
+
+  What it does not cover, because no check on the statement can without refusing ordinary queries,
+  is growth at **run time** from values that come from rows: `repeat(col, n)` over a column, `repeat(x, 100)` over `unnest(ARRAY[...])` or `generate_series` in
+  `FROM`, `string_agg` over many rows, a recursive CTE that doubles a string. Those are bounded by
+  `statement_timeout` and by the memory limit below, not by this check.
+
   Three repairs were tried and each cost more than it saved, which is why this is written down
   instead of quietly patched:
 

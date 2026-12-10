@@ -171,6 +171,15 @@ const WRITE_SEEDS: &[&str] = &[
     "SELECT repeat('x', int '200000000')",
     "SELECT repeat(repeat('x', '10000'), '20000')",
     "SELECT current_setting(setting_name := 'data_directory')",
+    // constant folding, N2 of the 0.1.13 review (0.1.14)
+    "SELECT length(format('%200000000s', 'x'))",
+    "SELECT length(format('%*s', 200000000, 'x'))",
+    "SELECT length(regexp_replace(repeat('x', 10000), '', repeat('y', 10000), 'g'))",
+    "SELECT length(repeat('x', (ARRAY[200000000])[1]))",
+    "SELECT length(repeat('x', (SELECT max(g) FROM generate_series(200000000,200000000) g)))",
+    "SELECT length(repeat(md5('x'), 7000000))",
+    "SELECT length(repeat(version(), 1000000))",
+    "SELECT length(r) FROM repeat('x', 200000000) r",
 ];
 
 /// Corpus of legitimate READS — exercises I3/I4 (canonicalisation, cost routing) and panic freedom.
