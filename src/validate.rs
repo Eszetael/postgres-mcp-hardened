@@ -1981,9 +1981,10 @@ fn exponent_expansion(text: &str) -> u64 {
     total
 }
 
-/// The size of a value cast to a type that pads: `char(n)` to n characters, `bit(n)` to n bits,
-/// an array of them per element (and there are no more elements than bytes). A type modifier of
-/// any other type is counted as bytes too, which over-counts and never under-counts.
+/// The size of a value cast to a type that pads: `char(n)` to n characters, `bit(n)` to n bits
+/// (shown as n characters), an array of them per element (and there are no more elements than
+/// bytes). A `bytea` is shown as `\x` and two hex digits per byte. A type modifier of any other
+/// type is counted as bytes too, which over-counts and never under-counts.
 fn padded_size(dt: &sqlparser::ast::DataType, inner: u64) -> u64 {
     use sqlparser::ast::{
         ArrayElemTypeDef as A, CharacterLength as L, DataType as D, TypeModifier,
@@ -1992,7 +1993,7 @@ fn padded_size(dt: &sqlparser::ast::DataType, inner: u64) -> u64 {
         match dt {
             D::Char(Some(L::IntegerLength { length, .. }))
             | D::Character(Some(L::IntegerLength { length, .. })) => length.saturating_mul(4),
-            D::Bit(Some(n)) => n / 8 + 1,
+            D::Bit(Some(n)) => *n,
             D::Numeric(sqlparser::ast::ExactNumberInfo::Precision(p))
             | D::Numeric(sqlparser::ast::ExactNumberInfo::PrecisionAndScale(p, _))
             | D::Decimal(sqlparser::ast::ExactNumberInfo::Precision(p))
@@ -2020,6 +2021,7 @@ fn padded_size(dt: &sqlparser::ast::DataType, inner: u64) -> u64 {
             let one = padded_size(e, 0);
             inner.saturating_add(inner.saturating_mul(one))
         }
+        D::Bytea => inner.saturating_mul(2).saturating_add(2),
         other => inner.saturating_add(pad(other)),
     }
 }
@@ -7154,6 +7156,16 @@ mod review_0114_tests {
         allowed("SELECT regexp_match('2024-01-05', '(\\d+)-(\\d+)-(\\d+)')");
         allowed("SELECT regexp_matches('a1b2', '([a-z])(\\d)', 'g')");
         allowed("SELECT regexp_match(name, repeat('(', 2000) || '.*' || repeat(')', 2000)) FROM t");
+    }
+
+    /// A bit string is shown as one character per bit, X'..' as four per hex digit, and a bytea
+    /// as two per byte.
+    #[test]
+    fn bit_strings_and_bytea_are_counted_as_shown() {
+        refused("SELECT length(B'1'::bit(9000000)::text)");
+        refused("SELECT length(repeat(B'1'::bit(4000000)::text, 3))");
+        refused("SELECT length(repeat('x', 5000000)::bytea::text)");
+        allowed("SELECT B'101'::bit(8), 'abc'::bytea, X'FF'");
     }
 
     // END review_0114_tests
