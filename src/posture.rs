@@ -63,7 +63,9 @@ impl RoleFacts {
         // are different statements, and only the second one justifies exposing a network listener.
         if self.sampled && self.writable == 0 {
             out.push(format!(
-                "may or may not be able to write: the check stopped at {} relations and this schema                  has more, so \"cannot write\" is something we did not verify",
+                "may or may not be able to write: the write check stopped after {} relations \
+                 with grants and this database has more, so \"cannot write\" is something we \
+                 did not verify",
                 self.scanned
             ));
         }
@@ -109,38 +111,30 @@ const MEMBERSHIPS_SQL: &str = "SELECT rolname FROM pg_roles \
        AND rolname <> current_user \
        AND pg_has_role(current_user, oid, 'MEMBER')";
 
-pub(crate) fn evaluate(db: Option<&str>) -> Result<RoleFacts, String> {
-    // `pg_roles`, deliberately, not `pg_authid`: `pg_authid` needs superuser, so basing the check on
-    // it would return "cannot tell" for exactly the least-privileged roles we most want to confirm.
-    const ROLE: &str = "SELECT current_user AS usr, rolsuper, rolbypassrls, rolcreatedb, \
-         rolcreaterole, rolreplication FROM pg_roles WHERE rolname = current_user";
-    // MEMBER, not USAGE. A role with NOINHERIT does not *hold* its groups' privileges until it runs
-    // SET ROLE — but it can run SET ROLE, so a USAGE test reports "safe" about a role that is one
-    // statement away from being unsafe. Asking about membership is asking the question that matters.
-    //
-    // Roles absent from older versions simply do not come back, so one query covers 13 through 17.
-    // Jedno zrodlo tresci — patrz `MEMBERSHIPS_SQL` wyzej.
-    const MEMBERSHIPS: &str = MEMBERSHIPS_SQL;
-    // Bounded: a schema with hundreds of thousands of relations must not turn a start-up check into
-    // an outage. When the bound is hit we say so rather than reporting a partial count as the whole.
-    //
-    // "Can write" is asked of EVERY role the connected one may become, not of `current_user` alone:
-    // a NOINHERIT role (the one `--setup-sql` generates) does not hold its groups' privileges until
-    // `SET ROLE`, and may run it, which is why the membership test above is MEMBER and not USAGE. The
-    // table test had the same blind spot and was left on `current_user`. It also looks at column
-    // privileges (`GRANT UPDATE (status)`), views (writable when simple), and sequences
-    // (`nextval`/`setval` change state), none of which `has_table_privilege` on a table sees.
-    //
-    // Not asked here: CREATE on a schema. On PostgreSQL 14 and older PUBLIC holds it on `public` by
-    // default, so a gate on it would call every stock install excessive; `--setup-sql` checks it.
-    const WRITABLE: &str = "WITH m AS ( \
+/// How many candidate relations the write check examines before it calls the rest a sample.
+pub(crate) const WRITE_SCAN_BOUND: u64 = 100_000;
+
+/// More than the bound is a sample; exactly the bound is a complete scan.
+fn is_sampled(scanned: u64) -> bool {
+    scanned > WRITE_SCAN_BOUND
+}
+
+/// The write check as one aggregate: counts, not a listing.
+fn writable_sql() -> String {
+    format!(
+        "WITH m AS ( \
              SELECT oid FROM pg_roles WHERE pg_has_role(current_user, oid, 'MEMBER')), \
          s AS ( \
              SELECT c.oid, c.relkind, n.nspname, c.relname FROM pg_class c \
              JOIN pg_namespace n ON n.oid = c.relnamespace \
              WHERE c.relkind IN ('r','p','f','v','S') \
                AND n.nspname NOT IN ('pg_catalog','information_schema') \
-               AND n.nspname NOT LIKE 'pg\\_%' LIMIT 5000), \
+               AND n.nspname NOT LIKE 'pg\\_%' \
+               AND (c.relacl IS NOT NULL \
+                    OR c.relowner IN (SELECT oid FROM m) \
+                    OR EXISTS (SELECT 1 FROM pg_attribute a \
+                               WHERE a.attrelid = c.oid AND a.attacl IS NOT NULL)) \
+             LIMIT {limit}), \
          w AS ( \
              SELECT s.*, EXISTS (SELECT 1 FROM m WHERE \
                  CASE WHEN s.relkind = 'S' THEN has_sequence_privilege(m.oid, s.oid, 'UPDATE') \
@@ -154,7 +148,42 @@ pub(crate) fn evaluate(db: Option<&str>) -> Result<RoleFacts, String> {
          SELECT count(*) AS scanned, \
                 count(*) FILTER (WHERE can_write) AS writable, \
                 (array_agg(nspname || '.' || relname) FILTER (WHERE can_write))[1:3] AS examples \
-         FROM w";
+         FROM w",
+        limit = WRITE_SCAN_BOUND + 1
+    )
+}
+
+pub(crate) fn evaluate(db: Option<&str>) -> Result<RoleFacts, String> {
+    // `pg_roles`, deliberately, not `pg_authid`: `pg_authid` needs superuser, so basing the check on
+    // it would return "cannot tell" for exactly the least-privileged roles we most want to confirm.
+    const ROLE: &str = "SELECT current_user AS usr, rolsuper, rolbypassrls, rolcreatedb, \
+         rolcreaterole, rolreplication FROM pg_roles WHERE rolname = current_user";
+    // MEMBER, not USAGE. A role with NOINHERIT does not *hold* its groups' privileges until it runs
+    // SET ROLE — but it can run SET ROLE, so a USAGE test reports "safe" about a role that is one
+    // statement away from being unsafe. Asking about membership is asking the question that matters.
+    //
+    // Roles absent from older versions simply do not come back, so one query covers 13 through 17.
+    // Jedno zrodlo tresci — patrz `MEMBERSHIPS_SQL` wyzej.
+    const MEMBERSHIPS: &str = MEMBERSHIPS_SQL;
+    // Bounded: a schema with millions of relations must not turn a start-up check into an outage.
+    // When the bound is passed we say so rather than reporting a partial count as the whole.
+    //
+    // Only relations the role could hold a write privilege on are examined: one owned by a role it
+    // may become, or one with explicit grants on it or on its columns. A relation with no grants at
+    // all (`relacl IS NULL`) carries PostgreSQL's defaults, under which only its owner may write, so
+    // leaving it out loses nothing. Before 0.1.14 every relation counted against a bound of 5000,
+    // and a clean role on a schema of exactly 5000 tables was refused a network listener (B5).
+    //
+    // "Can write" is asked of EVERY role the connected one may become, not of `current_user` alone:
+    // a NOINHERIT role (the one `--setup-sql` generates) does not hold its groups' privileges until
+    // `SET ROLE`, and may run it, which is why the membership test above is MEMBER and not USAGE. The
+    // table test had the same blind spot and was left on `current_user`. It also looks at column
+    // privileges (`GRANT UPDATE (status)`), views (writable when simple), and sequences
+    // (`nextval`/`setval` change state), none of which `has_table_privilege` on a table sees.
+    //
+    // Not asked here: CREATE on a schema. On PostgreSQL 14 and older PUBLIC holds it on `public` by
+    // default, so a gate on it would call every stock install excessive; `--setup-sql` checks it.
+    let writable_sql = writable_sql();
 
     let rows = |v: Value| -> Vec<Value> {
         v.get("rows")
@@ -186,10 +215,12 @@ pub(crate) fn evaluate(db: Option<&str>) -> Result<RoleFacts, String> {
         .filter_map(|r| r.get("rolname").and_then(|v| v.as_str()).map(String::from))
         .collect();
 
-    if let Some(w) = rows(query_catalog(WRITABLE, &[], db)?).first() {
-        facts.scanned = as_u64(w, "scanned");
+    if let Some(w) = rows(query_catalog(&writable_sql, &[], db)?).first() {
+        facts.sampled = is_sampled(as_u64(w, "scanned"));
+        // The query reads one past the bound to tell "exactly the bound" from "more"; the extra
+        // relation is not reported as examined.
+        facts.scanned = as_u64(w, "scanned").min(WRITE_SCAN_BOUND);
         facts.writable = as_u64(w, "writable");
-        facts.sampled = facts.scanned >= 5000;
         facts.writable_examples = w
             .get("examples")
             .and_then(|v| v.as_array())
@@ -312,7 +343,8 @@ pub(crate) fn enforce_start_policy(transport: &str, addr: &str) {
             }
             if facts.sampled {
                 eprintln!(
-                    "  (the write check examined the first 5000 relations; there may be more)"
+                    "  (the write check examined the first {} relations with grants; there are more)",
+                    WRITE_SCAN_BOUND
                 );
             }
             eprintln!();
@@ -614,7 +646,10 @@ pub(crate) fn report(db: Option<&str>) -> Value {
                 findings.push(Finding {
                     id: "role.sampled",
                     severity: Severity::Note,
-                    fact: "the write check stopped at 5000 relations; there may be more".into(),
+                    fact: format!(
+                        "the write check stopped after {} relations with grants; there are more",
+                        WRITE_SCAN_BOUND
+                    ),
                     fix: None,
                 });
             }
@@ -1029,6 +1064,39 @@ mod tests {
         let mut dev = Watched::default();
         assert!(!dev.observe("postgres", &["is a superuser".into()]));
         assert!(!dev.observe("postgres", &["is a superuser".into()]));
+    }
+
+    /// Exactly the bound is a complete scan; only more than it is a sample. B5: a clean role on a
+    /// schema of exactly 5000 tables was refused a network listener, because the old bound was 5000
+    /// and the test was `>=`.
+    #[test]
+    fn a_schema_of_exactly_the_bound_is_not_sampled() {
+        assert!(!is_sampled(WRITE_SCAN_BOUND));
+        assert!(is_sampled(WRITE_SCAN_BOUND + 1));
+        assert!(!is_sampled(5000));
+        let sql = writable_sql();
+        assert!(
+            sql.contains(&format!("LIMIT {}", WRITE_SCAN_BOUND + 1)),
+            "{sql}"
+        );
+        // Only relations with grants or a reachable owner are examined; the rest cannot be written.
+        assert!(sql.contains("relacl IS NOT NULL"), "{sql}");
+        assert!(sql.contains("attacl IS NOT NULL"), "{sql}");
+    }
+
+    /// The message an operator reads when the scan was cut: one sentence, no run of spaces left by
+    /// a line continuation (B5 found "this schema                  has more").
+    #[test]
+    fn the_sampled_message_reads_as_one_sentence() {
+        let f = RoleFacts {
+            user: "app".into(),
+            scanned: WRITE_SCAN_BOUND,
+            sampled: true,
+            ..Default::default()
+        };
+        let p = f.excessive();
+        assert_eq!(p.len(), 1);
+        assert!(!p[0].contains("  "), "stray whitespace: {p:?}");
     }
 }
 
