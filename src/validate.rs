@@ -1787,7 +1787,16 @@ fn size_of_uncached(expr: &Expr) -> Result<Sz, String> {
         Expr::Nested(inner) => size_of(inner)?,
         Expr::Cast {
             expr, data_type, ..
-        } => gate(&[size_of(expr)?], |b| padded_size(data_type, b[0])),
+        } => {
+            let computed = computed_text(expr);
+            gate(&[size_of(expr)?], |b| {
+                padded_size(data_type, b[0]).saturating_add(if computed {
+                    numbers_in(data_type, b[0])
+                } else {
+                    0
+                })
+            })
+        }
         Expr::Collate { expr, .. } => size_of(expr)?,
         Expr::Value(v) => match &v.value {
             Value::Placeholder(_) => Sz::Runtime,
@@ -1803,6 +1812,12 @@ fn size_of_uncached(expr: &Expr) -> Result<Sz, String> {
         Expr::CompoundIdentifier(v) => resolve_column(v).map_or(Sz::Runtime, |d| d.sz),
         Expr::Wildcard(_) | Expr::QualifiedWildcard(..) => Sz::Runtime,
         // an element, a slice or a field of a value is never larger than the value
+        Expr::CompoundFieldAccess { root, access_chain }
+            if row_field(root, access_chain).is_some() =>
+        {
+            let parts = row_field(root, access_chain).unwrap_or_default();
+            resolve_column(&parts).map_or(Sz::Runtime, |d| d.sz)
+        }
         Expr::CompoundFieldAccess { root, access_chain } => {
             let mut parts = vec![size_of(root)?];
             for a in access_chain {
@@ -1962,7 +1977,24 @@ fn literal_size(v: &Value) -> u64 {
         Value::HexStringLiteral(h) => (h.len() as u64).saturating_mul(4),
         _ => len,
     };
-    shown.saturating_add(exponent_expansion(&text))
+    // The text as written and as decoded (`E'..'`, `U&'..'`), each with `\` and `"` removed: an
+    // array or record literal unescapes `{1\e131071}` and `{"1e131071"}` into a number, and a
+    // backslash in the right place hid 6000 of them (round 2 of the 0.1.14 review).
+    let mut texts = vec![text.clone()];
+    match v {
+        Value::EscapedStringLiteral(s) => texts.push(decode_c_escapes(s)),
+        Value::UnicodeStringLiteral(s) => texts.push(decode_unicode_escapes(s)),
+        _ => {}
+    }
+    let expanded = texts
+        .iter()
+        .map(|t| {
+            let bare: String = t.chars().filter(|c| *c != '\\' && *c != '"').collect();
+            exponent_expansion(&bare)
+        })
+        .max()
+        .unwrap_or(0);
+    shown.saturating_add(expanded)
 }
 
 /// What the numbers with an exponent in a text add when read as `numeric`. A number counts only
@@ -2008,6 +2040,86 @@ fn exponent_expansion(text: &str) -> u64 {
         }
     }
     total
+}
+
+/// Whether an expression builds text at run of the planner rather than spelling it: a
+/// concatenation or a text function. Its exponents cannot be read the way a literal's can.
+fn computed_text(e: &Expr) -> bool {
+    match e {
+        Expr::Nested(i) | Expr::Cast { expr: i, .. } => computed_text(i),
+        Expr::BinaryOp { op, .. } => {
+            matches!(op, BinaryOperator::StringConcat)
+                || matches!(op, BinaryOperator::Custom(c) if pg_operator_name(c) == "||")
+        }
+        Expr::Substring { .. } | Expr::Trim { .. } | Expr::Overlay { .. } => true,
+        Expr::Function(f) => matches!(
+            last_part_name(&f.name).as_deref(),
+            Some(
+                "repeat"
+                    | "concat"
+                    | "concat_ws"
+                    | "format"
+                    | "replace"
+                    | "translate"
+                    | "lpad"
+                    | "rpad"
+                    | "upper"
+                    | "lower"
+                    | "initcap"
+                    | "reverse"
+                    | "btrim"
+                    | "ltrim"
+                    | "rtrim"
+                    | "substr"
+                    | "substring"
+                    | "left"
+                    | "right"
+                    | "split_part"
+                    | "chr"
+                    | "overlay"
+                    | "regexp_replace"
+                    | "regexp_substr"
+                    | "array_to_string"
+                    | "to_char"
+                    | "text"
+                    | "encode"
+                    | "convert_from"
+                    | "unistr"
+                    | "string_agg"
+                    | "quote_literal"
+                    | "quote_ident"
+                    | "quote_nullable"
+                    | "textcat"
+            )
+        ),
+        _ => false,
+    }
+}
+
+/// What text built by an expression (`('{' || repeat('1e131071,', 6000) || '1}')::numeric[]`)
+/// can hold as numbers once read as a type that holds numbers: one widest numeric for a scalar,
+/// one per three bytes (`1e9` and a separator) for an array, JSON or a range.
+fn numbers_in(dt: &sqlparser::ast::DataType, inner: u64) -> u64 {
+    use sqlparser::ast::{DataType as D, ExactNumberInfo as E};
+    match dt {
+        D::Numeric(E::None) | D::Decimal(E::None) | D::Dec(E::None) => NUMERIC_MAX_TEXT,
+        D::Array(
+            sqlparser::ast::ArrayElemTypeDef::SquareBracket(e, _)
+            | sqlparser::ast::ArrayElemTypeDef::AngleBracket(e)
+            | sqlparser::ast::ArrayElemTypeDef::Parenthesis(e)
+            | sqlparser::ast::ArrayElemTypeDef::ParenthesisNotNull(e)
+            | sqlparser::ast::ArrayElemTypeDef::Qualified(e, _),
+        ) if numbers_in(e, 0) > 0 => (inner / 3 + 1).saturating_mul(NUMERIC_MAX_TEXT),
+        D::JSON | D::JSONB => (inner / 3 + 1).saturating_mul(NUMERIC_MAX_TEXT),
+        D::Custom(n, _) => match last_part_name(n).as_deref() {
+            Some("numrange" | "nummultirange" | "jsonb" | "json") => {
+                (inner / 3 + 1).saturating_mul(NUMERIC_MAX_TEXT)
+            }
+            Some("numeric" | "decimal") => NUMERIC_MAX_TEXT,
+            _ => 0,
+        },
+        _ => 0,
+    }
 }
 
 /// The size of a value cast to a type that pads: `char(n)` to n characters, `bit(n)` to n bits
@@ -2781,16 +2893,19 @@ fn known_call_size(name: &str, args: &[&Expr], b: &[u64]) -> Result<Option<u64>,
         }
         // casefold (PostgreSQL 18): full case folding maps a character to at most three
         "casefold" => arg(0).saturating_mul(3).saturating_add(SMALL),
-        // ST_Buffer(geometry, radius [, quad_segs or 'quad_segs=N ..']): every vertex can gain a
-        // round join of 4 x quad_segs points (8 by default). Not measured against PostGIS.
+        // ST_Buffer(geometry, radius [, quad_segs or 'quad_segs=N ..']): every input vertex can
+        // become a round join of 4 x quad_segs + 1 points of 16 bytes, twice that as text. The
+        // input has at most one vertex per two bytes. Measured in round 2 of the 0.1.14 review on
+        // PostGIS 3.5: a 5000-point MULTIPOINT with quad_segs=64 was 20.6 MB, 41 MB as text, which
+        // the earlier bound put at 9 MB.
         "st_buffer" => {
             let k = match args.get(2) {
                 None => 8,
                 Some(a) => buffer_quad_segs(a),
             };
-            arg(0)
-                .saturating_add(SMALL)
-                .saturating_mul(k.saturating_mul(4).saturating_add(8))
+            (arg(0) / 2 + 1)
+                .saturating_mul(k.saturating_mul(4).saturating_add(1))
+                .saturating_mul(32)
         }
         "regexp_match" | "regexp_matches" => {
             let groups = args
@@ -3252,6 +3367,10 @@ fn resolve_column(parts: &[sqlparser::ast::Ident]) -> Option<ColDef> {
     SCOPES.with(|s| {
         let scopes = s.borrow();
         match parts {
+            // A name a scope is known to supply binds there. A scope with a stored table might
+            // supply it too, or not: the search goes on outward, and a constant definition found
+            // further out is taken (round 2 of the 0.1.14 review: `(SELECT repeat(v, 120) FROM t)`
+            // over `(SELECT repeat('x', 8000000) v) s` stopped at `t`).
             [name] => {
                 let n = lower(name);
                 for sc in scopes.iter().rev() {
@@ -3266,9 +3385,6 @@ fn resolve_column(parts: &[sqlparser::ast::Ident]) -> Option<ColDef> {
                     }
                     if found.is_some() {
                         return found;
-                    }
-                    if !sc.opaque.is_empty() {
-                        return None;
                     }
                 }
                 None
@@ -3301,6 +3417,23 @@ fn resolve_column(parts: &[sqlparser::ast::Ident]) -> Option<ColDef> {
             _ => None,
         }
     })
+}
+
+/// `(s).n`: a field of a whole-row reference, the same column as `s.n`.
+fn row_field(
+    root: &Expr,
+    chain: &[sqlparser::ast::AccessExpr],
+) -> Option<Vec<sqlparser::ast::Ident>> {
+    let mut r = root;
+    while let Expr::Nested(i) = r {
+        r = i;
+    }
+    match (r, chain) {
+        (Expr::Identifier(rel), [sqlparser::ast::AccessExpr::Dot(Expr::Identifier(col))]) => {
+            Some(vec![rel.clone(), col.clone()])
+        }
+        _ => None,
+    }
 }
 
 /// Set-returning functions: their rows are produced at run time, never folded into one value.
@@ -4138,6 +4271,13 @@ fn const_number(expr: &Expr) -> Result<Num, String> {
                 _ if vals.contains(&Num::Unknown) || is_constant_expr(expr) => Num::Unknown,
                 _ => Num::Runtime,
             }
+        }
+        // `(s).n` is the column `s.n`
+        Expr::CompoundFieldAccess { root, access_chain }
+            if row_field(root, access_chain).is_some() =>
+        {
+            let parts = row_field(root, access_chain).unwrap_or_default();
+            resolve_column(&parts).map_or(Num::Runtime, |d| d.num)
         }
         // `(ARRAY[200000000])[1]`: an element of a constant array is that element
         Expr::CompoundFieldAccess { root, access_chain } => {
@@ -7969,6 +8109,68 @@ mod review_0114_tests {
         refused("SELECT ST_Buffer(ST_MakePoint(0,0), 10, 1000000)");
         refused("SELECT ST_Buffer(ST_MakePoint(0,0), 10, upper('quad_segs=8'))");
         refused("SELECT jsonb_pretty(jsonb_build_array(repeat('x', 3000)))");
+    }
+
+    /// An array or record literal unescapes backslashes and quotes, so `{1\e131071}` is a number.
+    #[test]
+    fn an_escaped_exponent_still_counts() {
+        for one in ["1\\e131071", "\\1e131071", "1e\\131071", "\"1e131071\""] {
+            refused(&format!(
+                "SELECT length('{{{}}}'::numeric[]::text)",
+                vec![one; 80].join(",")
+            ));
+        }
+        refused(&format!(
+            "SELECT length(E'{{{}}}'::numeric[]::text)",
+            vec!["1\\\\e131071"; 80].join(",")
+        ));
+        refused(&format!(
+            "SELECT length(U&'{{{}}}'::numeric[]::text)",
+            vec!["1\\0065131071"; 80].join(",")
+        ));
+        allowed("SELECT '{\"a\\\\b\", \"c\"}'::text[], '{\"k\": \"v\\\\n\"}'::jsonb");
+    }
+
+    /// Text built by the planner can hold numbers a literal scan never sees.
+    #[test]
+    fn numbers_in_built_text_count_when_read_as_numbers() {
+        refused("SELECT length(('{' || repeat('1e131071,', 6000) || '1}')::numeric[]::text)");
+        refused("SELECT length(('[' || repeat('1e131071,', 6000) || '1]')::jsonb::text)");
+        allowed("SELECT ('1' || 'e5')::numeric, (2 + 3)::numeric, ('{' || '1,2' || '}')::int[]");
+        allowed("SELECT ('{\"a\":' || 1 || '}')::jsonb");
+    }
+
+    /// A name an inner scope with a stored table does not prove to be its own keeps the search
+    /// going outward, and `(s).n` is `s.n`.
+    #[test]
+    fn a_name_not_proven_inner_is_searched_outward() {
+        for sql in [
+            "SELECT (SELECT length(repeat(v,120)) FROM t LIMIT 1) a, \
+             (SELECT length(repeat(v,120)) FROM t LIMIT 1) b FROM (SELECT repeat('x',8000000) v) s",
+            "SELECT (SELECT length(repeat('x', n)) FROM t LIMIT 1) FROM (SELECT 200000000 n) s",
+            "SELECT (SELECT length(repeat('x', s.n)) FROM t LIMIT 1) FROM (SELECT 200000000 n) s",
+            "SELECT length(repeat('x', (s).n)) FROM (SELECT 200000000 n) s",
+            "SELECT length(repeat('x', m)) FROM (SELECT 200000000 AS n) s, \
+             LATERAL (SELECT n AS m FROM t LIMIT 1) l",
+        ] {
+            refused(sql);
+        }
+        allowed("SELECT (SELECT max(id) FROM t) FROM (SELECT 1 AS n) s");
+        allowed("SELECT (SELECT repeat(name, 2) FROM t LIMIT 1) FROM (SELECT 'x' AS v) s");
+    }
+
+    /// ST_Buffer: (4 x quad_segs + 1) points of 16 bytes per input vertex, twice as text.
+    #[test]
+    fn st_buffer_counts_every_vertex() {
+        let pts = (0..5000)
+            .map(|i| format!("{} {}", i % 100, i / 100))
+            .collect::<Vec<_>>()
+            .join(",");
+        refused(&format!(
+            "SELECT length(ST_AsText(ST_Buffer(ST_GeomFromText('MULTIPOINT({pts})'), 1, 'quad_segs=64')))"
+        ));
+        allowed("SELECT ST_Buffer(ST_MakePoint(0,0), 10)");
+        allowed("SELECT ST_Buffer(ST_MakePoint(0,0), 10, 'quad_segs=16')");
     }
 
     // END review_0114_tests
