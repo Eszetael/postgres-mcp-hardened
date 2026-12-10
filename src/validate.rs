@@ -1812,6 +1812,12 @@ fn size_of_uncached(expr: &Expr) -> Result<Sz, String> {
         Expr::CompoundIdentifier(v) => resolve_column(v).map_or(Sz::Runtime, |d| d.sz),
         Expr::Wildcard(_) | Expr::QualifiedWildcard(..) => Sz::Runtime,
         // an element, a slice or a field of a value is never larger than the value
+        Expr::CompoundFieldAccess { root, access_chain }
+            if row_field(root, access_chain).is_some() =>
+        {
+            let parts = row_field(root, access_chain).unwrap_or_default();
+            resolve_column(&parts).map_or(Sz::Runtime, |d| d.sz)
+        }
         Expr::CompoundFieldAccess { root, access_chain } => {
             let mut parts = vec![size_of(root)?];
             for a in access_chain {
@@ -3358,6 +3364,10 @@ fn resolve_column(parts: &[sqlparser::ast::Ident]) -> Option<ColDef> {
     SCOPES.with(|s| {
         let scopes = s.borrow();
         match parts {
+            // A name a scope is known to supply binds there. A scope with a stored table might
+            // supply it too, or not: the search goes on outward, and a constant definition found
+            // further out is taken (round 2 of the 0.1.14 review: `(SELECT repeat(v, 120) FROM t)`
+            // over `(SELECT repeat('x', 8000000) v) s` stopped at `t`).
             [name] => {
                 let n = lower(name);
                 for sc in scopes.iter().rev() {
@@ -3372,9 +3382,6 @@ fn resolve_column(parts: &[sqlparser::ast::Ident]) -> Option<ColDef> {
                     }
                     if found.is_some() {
                         return found;
-                    }
-                    if !sc.opaque.is_empty() {
-                        return None;
                     }
                 }
                 None
@@ -3407,6 +3414,23 @@ fn resolve_column(parts: &[sqlparser::ast::Ident]) -> Option<ColDef> {
             _ => None,
         }
     })
+}
+
+/// `(s).n`: a field of a whole-row reference, the same column as `s.n`.
+fn row_field(
+    root: &Expr,
+    chain: &[sqlparser::ast::AccessExpr],
+) -> Option<Vec<sqlparser::ast::Ident>> {
+    let mut r = root;
+    while let Expr::Nested(i) = r {
+        r = i;
+    }
+    match (r, chain) {
+        (Expr::Identifier(rel), [sqlparser::ast::AccessExpr::Dot(Expr::Identifier(col))]) => {
+            Some(vec![rel.clone(), col.clone()])
+        }
+        _ => None,
+    }
 }
 
 /// Set-returning functions: their rows are produced at run time, never folded into one value.
@@ -4244,6 +4268,13 @@ fn const_number(expr: &Expr) -> Result<Num, String> {
                 _ if vals.contains(&Num::Unknown) || is_constant_expr(expr) => Num::Unknown,
                 _ => Num::Runtime,
             }
+        }
+        // `(s).n` is the column `s.n`
+        Expr::CompoundFieldAccess { root, access_chain }
+            if row_field(root, access_chain).is_some() =>
+        {
+            let parts = row_field(root, access_chain).unwrap_or_default();
+            resolve_column(&parts).map_or(Num::Runtime, |d| d.num)
         }
         // `(ARRAY[200000000])[1]`: an element of a constant array is that element
         Expr::CompoundFieldAccess { root, access_chain } => {
@@ -8104,6 +8135,25 @@ mod review_0114_tests {
         refused("SELECT length(('[' || repeat('1e131071,', 6000) || '1]')::jsonb::text)");
         allowed("SELECT ('1' || 'e5')::numeric, (2 + 3)::numeric, ('{' || '1,2' || '}')::int[]");
         allowed("SELECT ('{\"a\":' || 1 || '}')::jsonb");
+    }
+
+    /// A name an inner scope with a stored table does not prove to be its own keeps the search
+    /// going outward, and `(s).n` is `s.n`.
+    #[test]
+    fn a_name_not_proven_inner_is_searched_outward() {
+        for sql in [
+            "SELECT (SELECT length(repeat(v,120)) FROM t LIMIT 1) a, \
+             (SELECT length(repeat(v,120)) FROM t LIMIT 1) b FROM (SELECT repeat('x',8000000) v) s",
+            "SELECT (SELECT length(repeat('x', n)) FROM t LIMIT 1) FROM (SELECT 200000000 n) s",
+            "SELECT (SELECT length(repeat('x', s.n)) FROM t LIMIT 1) FROM (SELECT 200000000 n) s",
+            "SELECT length(repeat('x', (s).n)) FROM (SELECT 200000000 n) s",
+            "SELECT length(repeat('x', m)) FROM (SELECT 200000000 AS n) s, \
+             LATERAL (SELECT n AS m FROM t LIMIT 1) l",
+        ] {
+            refused(sql);
+        }
+        allowed("SELECT (SELECT max(id) FROM t) FROM (SELECT 1 AS n) s");
+        allowed("SELECT (SELECT repeat(name, 2) FROM t LIMIT 1) FROM (SELECT 'x' AS v) s");
     }
 
     // END review_0114_tests
