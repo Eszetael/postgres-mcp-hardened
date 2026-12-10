@@ -218,13 +218,15 @@ docker run --rm -p 127.0.0.1:8080:8080 --memory=512m \
   ghcr.io/eszetael/postgres-mcp-hardened:latest
 ```
 
-`--memory` is not decoration. The server idles at 7.7 MB and a normal request costs single-digit
-megabytes, but a caller can write `SELECT repeat('x', 100000000)` and drive peak memory to 400 MB —
-not through the result, which stays bounded at 300 bytes, but through the cost guard's own
-`EXPLAIN`, which PostgreSQL fills with the constant it folded while planning. That is a named
-residual risk in [`THREAT_MODEL.md`](THREAT_MODEL.md), with the three repairs that were tried and
-what each one broke. Until it is closed, the memory limit is the thing that holds, so set one:
-`--memory` here, `MemoryMax=` under systemd.
+`--memory` is not decoration. A backend memory limit is required, not optional. The server idles at
+7.7 MB and a normal request costs single-digit megabytes, but PostgreSQL folds constant expressions
+while planning (`SELECT repeat('x', 100000000)`), and the cost guard's own `EXPLAIN` then holds
+the folded value. Since 0.1.14 the validator sizes every plan-time constant against a fail-closed
+model (8 MB per value, 32 MB per statement) and refuses a statement over it, or a call it has no
+bound for. That is defence in depth: reviews keep finding shapes a model lacks, and it cannot bound
+growth at run time from rows. The guarantee is the database's own limit, so set all three:
+`statement_timeout`, `work_mem`, and a memory limit on the backend (`--memory` here, a cgroup, or
+`MemoryMax=` under systemd). See the residual risk in [`THREAT_MODEL.md`](THREAT_MODEL.md).
 
 `MCP_ADDR` must bind `0.0.0.0` and not `127.0.0.1`, or the server listens on an interface that only
 exists inside the container and the published port answers nothing. The other easy one: `localhost`
@@ -925,7 +927,7 @@ Reproduce it with `tests/soak.sh` rather than believing the paragraph.
 | `MCP_DATABASE_URLS` | several databases from one server: `prod=postgres://…;dev=postgres://…` (tools then take a `database` argument) |
 | `MCP_SERVER_LABEL` | name shown in the client UI, e.g. `production` → `postgres-mcp-hardened (production)` |
 | `MCP_SHOW_PARTITIONS` | `1` to list partition children as well (hidden by default) |
-| `MCP_ALLOW_FUNCTIONS` | comma-separated catalog functions to permit that we do not know to be read-only |
+| `MCP_ALLOW_FUNCTIONS` | comma-separated functions to permit that we do not know to be read-only. Since 0.1.14 it has a second role: a user-defined or extension function called with only constant arguments is refused unless it is listed here (for example `MCP_ALLOW_FUNCTIONS=public.my_fn,mylib_fn`), because the validator has no size bound for it. Extension functions on the built-in size list (PostGIS, pgvector, pgcrypto, pg_trgm, unaccent, uuid-ossp...) are sized only when called unqualified; a schema-qualified name other than `pg_catalog` is not treated as the built-in |
 | `MCP_TRUSTED_EXTENSIONS` | comma-separated extensions whose functions count as built-in under a surface allowlist (default `pgcrypto,citext,hstore,pg_trgm,uuid-ossp,ltree,cube,earthdistance`; empty = none). With an allowlist active, start-up prints a warning naming every installed extension (PostGIS, pgvector, TimescaleDB, ...) that is not in this list, with the value to set. Extensions that reach outside the database (`dblink`, `postgres_fdw`, `file_fdw`, `adminpack`, `lo`, untrusted languages such as `plpython3u`) are named separately as ones not to trust and are never in that value |
 | `MCP_SSLROOTCERT` | path to a PEM CA bundle for TLS to PostgreSQL (e.g. the AWS RDS bundle); system and Mozilla roots are trusted by default |
 | `MCP_MAX_INFLIGHT_PER_CLIENT` | max concurrent requests from one client (default 4; `0` disables) |

@@ -1,5 +1,128 @@
 # Changelog
 
+## 0.1.14 — 2026-12-11 — readiness
+
+The release that makes the server safe to run in front of a customer's database: the constant-folding
+size check is rebuilt as a model over every constant subtree, the audit log and the posture check
+fail closed, and a database that stops answering no longer hangs a session. An independent review
+went through the branch in three rounds. Its first-round high-severity findings (size shapes the
+model lacked, a torn audit line, a re-check that failed every time on one query) were found and
+fixed before this release; none of them was in a published version in this form. Round two found
+further size shapes (a scope search, escaped exponents, `ST_Buffer`), also fixed before release.
+
+### Behaviour changes — read before upgrading
+
+- **Functions called with only constant arguments are refused unless listed.** A user-defined or
+  extension function whose arguments are all constants (`SELECT my_fn(1)`, `SELECT hstore('a=>1')`)
+  is refused by name, because the validator has no upper bound for what it returns and PostgreSQL may
+  fold it while planning. Add it to `MCP_ALLOW_FUNCTIONS` (for example `MCP_ALLOW_FUNCTIONS=my_fn`).
+  Calls that read a column, a parameter or a stored relation are not affected. Extension functions on
+  the built-in size list (PostGIS, pgvector, pgcrypto, fuzzystrmatch, pg_trgm, unaccent, uuid-ossp)
+  are sized only when written unqualified: the schema an extension lives in is unknown at validate
+  time. A name qualified with any schema other than `pg_catalog` (`public.upper`) is not the built-in
+  and takes the same refuse-unless-listed path.
+- **The audit log is fail-closed.** With `MCP_AUDIT_LOG` set, a request that can return data is
+  refused while the log is not writable, and its result is withheld if its own record did not reach
+  the file. `MCP_AUDIT_FAIL_OPEN=1` restores 0.1.13 behaviour (announced at start-up).
+- **The role is re-checked every 60 s.** `MCP_POSTURE_RECHECK_SECS` (default 60, `0` off, all
+  transports). The baseline is the set of findings when serving began; any new finding (a write
+  privilege on a new relation, `SUPERUSER`, `CREATEROLE`, `BYPASSRLS`, `REPLICATION`, `CREATEDB`, a
+  new membership) refuses data requests and `/ready` answers 503 until it is revoked. A role that
+  already writes at start-up (stdio, loopback) is refused once it gains write on a new relation,
+  until restart. The check fails closed: three failures in a row, or no success for two intervals
+  plus the request budget, also refuse. `MCP_ALLOW_EXCESSIVE_ROLE` keeps it report-only.
+- **Setup SQL grants `CONNECTION LIMIT 17`** (pool of 16 plus the re-check's connection). A role
+  created by an earlier setup with a lower limit needs `ALTER ROLE ... CONNECTION LIMIT 17`.
+- **A hung database is bounded.** A paused or frozen database enforces no `statement_timeout`; both
+  transports now give up after statement timeout plus 10 s (`MCP_CONN_TIMEOUT_SECS` when the
+  timeout is off) and answer with an error. stdio no longer blocks for ever. The abandoned worker
+  keeps its pool permit and in-flight slot until the database answers, so threads cannot pile up.
+  `/ready` is bounded to 3 s.
+- **Requests that do not reach the database take no in-flight slot:** `initialize`, `ping`,
+  `tools/list`, `prompts/list`, `server/discover` and notifications pass the rate limit only. With
+  four requests stuck on a paused database, `tools/list` used to be refused as "too many in flight".
+
+### Plan-time constant folding
+
+PostgreSQL folds constant expressions while planning, so `SELECT repeat('x', 100000000)` makes the
+cost guard's own `EXPLAIN` hold the folded value. 0.1.13 sized a list of five amplifiers; the N2
+review of 0.1.13 built about 200 MB with `format()` widths, `regexp_replace`, `repeat(md5())`,
+array-subscript and `generate_series` counts. Now, in an expression that reads no column, parameter
+or stored relation:
+
+- every node is sized: operators, `CASE`, scalar subqueries, `substring`/`trim`/`overlay`, arrays,
+  casts that pad (`char(n)`, `bit(n)`, `bytea` as `\x` plus two hex digits per byte);
+- a call is sized only from an allowlist with a bound as a function of its argument sizes (`format`
+  widths including `*`, `regexp_replace`, `regexp_match` as input times groups, `translate`,
+  `overlay`, `concat_ws`, `to_char`, JSON builders, `normalize`, `casefold`, `jsonb_pretty`,
+  `jsonb_path_query_array`, `ST_Buffer` per input vertex and `quad_segs`); an unlisted call is
+  refused by name, or accepted through `MCP_ALLOW_FUNCTIONS`;
+- arrays and rows as text can double per nesting level and are sized so (2 x sum + 3 per element
+  + 24);
+- exponents in literals count, however written: `'[1e131071, ...]'::jsonb`, `{1e131071}` arrays,
+  behind backslash escapes, and in text the planner builds (a cast of a concatenation to a numeric
+  type counts one widest numeric, 147.5 kB, per element);
+- a column that refers to a derived table, a CTE, a `VALUES` list or a `LATERAL` subquery is sized
+  through its definition, as PostgreSQL pulls these up and folds them; an unproven name is searched
+  outward and takes the constant definition (fail closed); counts are evaluated through them; a
+  set-returning function's columns and the recursive term of a recursive CTE are run time;
+- a constant array subscript is evaluated, and a count from a subquery over `generate_series`,
+  `VALUES` or a constant CTE is evaluated or refused;
+- the limits are 8 MB per value and 32 MB per statement (all folded constants added up, which also
+  stops thousands of small constants and quadratic `||` chains).
+
+Which CTEs are constant is now found in linear time (a 2900-CTE chain took 2.18 s).
+
+This is defence in depth, not the guarantee. It is a model; each review round found shapes it did
+not have, and it does not bound run-time growth from rows (`repeat(col, n)`, `string_agg` over many
+rows, a recursive CTE that doubles a string). The guarantee is the database's own limit:
+`statement_timeout`, `work_mem` and a memory limit on the backend (container `--memory`, a cgroup,
+`MemoryMax=`). Running without one is not supported.
+
+### Audit log
+
+- Fail-closed, as above; `/ready` answers 503 (and probes for recovery) and the gauge
+  `mcp_audit_log_writable` reports the state.
+- A record is appended as one buffer; on any error the file is cut back to its previous length, so a
+  full disk leaves whole lines only, and the chain state is rolled back so the next record links to
+  the last entry actually in the file.
+- Exactly one of "delivered" or "abandoned" wins per request. A transport that gives up first
+  records `timeout` with caller, `sql_fp`, tool and `request_id`; the worker's late record becomes
+  `completed_after_timeout` (with `decision_before_timeout`) and its result is not sent. Every
+  record of a request carries `request_id`. Same on stdio and HTTP.
+- Posture changes are recorded (`posture_changed`, `posture_restored`, `posture_unverified`,
+  `posture_verified`).
+
+### Posture and start-up
+
+- A schema with 5000 or more relations no longer refuses a clean role (a network listener on exactly
+  5000 tables was refused). Only relations the role could hold a write on are examined, the bound
+  is 100000, and only more than the bound is a sample.
+- Notes in the report, not refusals: `USAGE` on a sequence (`nextval`), `CREATE` on a schema, `CREATE`
+  on the database, each with the `REVOKE` that removes it. The notes query guards
+  `has_sequence_privilege` so it does not raise on a table.
+- With `MCP_ALLOW_SCHEMAS` or `MCP_ALLOW_TABLES` set, installed extensions outside
+  `MCP_TRUSTED_EXTENSIONS` are named at start-up with the value that would allow them. `dblink`,
+  `postgres_fdw`, `file_fdw`, `adminpack`, `lo`, `plsh`, `http`/`pg_net` and untrusted procedural
+  languages are named separately and never suggested.
+- Message fixes: "can write to N tables (for example ...)" never named a table (the examples were
+  decoded as null); the baseline line says report-only under `MCP_ALLOW_EXCESSIVE_ROLE`; pool-wait
+  expiry no longer says "too many concurrent queries" while the database is paused; connection
+  refused or timed out no longer gives TLS advice; SQLSTATE 57P01/57P02/57P03 and a connection lost
+  mid-request are named; the "TLS: N trust anchors" line prints once.
+
+### Validator speed
+
+0.1.13 validated a 30000-term chain (`1+1+...`) in 20 to 60 s or overflowed the stack. The size
+check now runs post-order with a per-scan memo; the same input takes about 0.15 s.
+
+### Tests
+
+The acceptance suite runs 465 checks (fifteen more than 0.1.13: audit-log, posture re-check and hung
+database cases, and `tools/list` on a paused database). The adversarial corpus and the unit tests
+cover each reproducer from the review; the realistic-query set and the 227-query corpus give the same
+decisions as 0.1.13 outside constant subtrees.
+
 ## 0.1.13 — 2026-12-09 — sqlparser 0.64
 
 The parser under the validator moves from sqlparser 0.63 to 0.64. A parser upgrade is the riskiest
