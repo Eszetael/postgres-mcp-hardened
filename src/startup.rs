@@ -194,6 +194,7 @@ pub(crate) const KNOWN_VARS: &[&str] = &[
     "MCP_ALLOW_CATALOG",
     "MCP_ALLOW_PLAINTEXT_DB",
     "MCP_ALLOW_SCHEMAS",
+    "MCP_POSTURE_RECHECK_SECS",
     "MCP_PROTOCOL_PREVIEW",
     "MCP_ALLOW_TABLES",
     "MCP_AUDIT_FAIL_OPEN",
@@ -716,13 +717,17 @@ pub(crate) fn preflight_config() {
         ("MCP_MAX_CONNECTIONS", false),
         ("MCP_MAX_CONNECTIONS_PER_IP", false),
         ("MCP_CONN_TIMEOUT_SECS", false),
+        ("MCP_POSTURE_RECHECK_SECS", true),
     ] {
         if let Ok(v) = std::env::var(var) {
-            // These three are read as whole numbers; "1e3" or "2.5" would pass a float check and
+            // These are read as whole numbers; "1e3" or "2.5" would pass a float check and
             // then silently fall back to the default.
             let whole = matches!(
                 var,
-                "MCP_MAX_CONNECTIONS" | "MCP_MAX_CONNECTIONS_PER_IP" | "MCP_CONN_TIMEOUT_SECS"
+                "MCP_MAX_CONNECTIONS"
+                    | "MCP_MAX_CONNECTIONS_PER_IP"
+                    | "MCP_CONN_TIMEOUT_SECS"
+                    | "MCP_POSTURE_RECHECK_SECS"
             );
             if whole
                 && v.trim().parse::<u64>().is_err()

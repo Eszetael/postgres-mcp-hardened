@@ -258,6 +258,12 @@ pub(crate) async fn health_handler() -> impl axum::response::IntoResponse {
 }
 
 pub(crate) async fn ready_handler() -> impl axum::response::IntoResponse {
+    if crate::posture::drifted() {
+        return (
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "role gained privileges since start-up",
+        );
+    }
     // Not ready while a fail-closed audit log cannot be written: every data request would be refused,
     // and an orchestrator should route elsewhere. The probe is what notices recovery — without it a
     // pod taken out of rotation would never receive the request that finds the disk has space again.

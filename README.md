@@ -947,7 +947,8 @@ Reproduce it with `tests/soak.sh` rather than believing the paragraph.
 | `MCP_ALLOW_TABLES` | relations a query may reach, e.g. `public.orders,analytics.*` |
 | `MCP_ALLOW_CATALOG` | `1` to keep `pg_catalog` reachable while an allowlist is active |
 | `MCP_ALLOW_PLAINTEXT_DB` | set to `i-accept-the-risk` to allow `sslmode=disable` to a database that is not on this machine |
-| `MCP_ALLOW_EXCESSIVE_ROLE` | set to `i-accept-the-risk` to serve a network listener with a role that can write |
+| `MCP_ALLOW_EXCESSIVE_ROLE` | set to `i-accept-the-risk` to serve a network listener with a role that can write; it also stops the periodic re-check from refusing queries when the role gains privileges later (the change is still logged and audited) |
+| `MCP_POSTURE_RECHECK_SECS` | seconds between re-checks of what the database role may do (default 60, every transport; `0` switches it off). The first check is the baseline: if a role that was a reader at start-up gains more later (a `GRANT INSERT`, membership of `pg_write_all_data`), data requests are refused and `/ready` answers 503 until it is a reader again, and each transition is logged once and recorded in the audit (`posture_changed`, `posture_restored`). A role that was already more than a reader at start-up, which stdio and loopback allow, is left as it was accepted |
 | `MCP_ALLOW_ANONYMOUS_NETWORK` | set to `i-accept-the-risk` to serve a network listener with no authentication |
 | `MCP_ALLOWED_ORIGINS` | browser origins permitted to call this server, e.g. `https://my-client.example`. Empty means no browser page may reach it: a page the user is merely visiting can make their browser POST to `localhost`, which is DNS rebinding's whole trick |
 | `MCP_ALLOWED_HOSTS` | extra `Host` values accepted when listening on loopback (localhost and 127.0.0.1 always are) |

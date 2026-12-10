@@ -362,9 +362,151 @@ pub(crate) fn enforce_start_policy(transport: &str, addr: &str) {
     }
 }
 
+// --- Periodic re-check ---
+//
+// The start-up gate answers "what can this role do" once. A `GRANT INSERT` an hour later went
+// unnoticed until the next restart (B4, 2026-12-09): the validator still refused every write, so no
+// data changed, but the guarantee the gate exists for — a role no bug of ours can turn into a
+// writer — was gone without a word. The re-check asks the same question every
+// `MCP_POSTURE_RECHECK_SECS` (default 60, `0` = off) and, if a role that was a reader at start-up
+// no longer is, refuses data requests and fails `/ready` until it is a reader again.
+//
+// A role that was already more than a reader at start-up (stdio or loopback, where that is
+// allowed, or `MCP_ALLOW_EXCESSIVE_ROLE`) is the operator's accepted baseline: the re-check does
+// not start refusing what the operator chose to run.
+
+/// Set while a role that was a reader at start-up has gained more.
+static DRIFT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// What a data request is told while [`DRIFT`] is set.
+pub(crate) const DRIFT_REFUSAL: &str = "the database role was a reader when this server started and \
+     has since gained more (a GRANT after start-up, found by the periodic re-check), so queries are \
+     refused until it is a reader again. The server log names what changed; revoke it, or recreate \
+     the role with --print-setup-sql.";
+
+/// Whether the re-check has found a role that gained privileges since start-up.
+pub(crate) fn drifted() -> bool {
+    DRIFT.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// `MCP_POSTURE_RECHECK_SECS`: seconds between re-checks, `None` when switched off with `0`.
+pub(crate) fn recheck_interval() -> Option<std::time::Duration> {
+    recheck_interval_from(std::env::var("MCP_POSTURE_RECHECK_SECS").ok().as_deref())
+}
+
+fn recheck_interval_from(v: Option<&str>) -> Option<std::time::Duration> {
+    const DEFAULT_SECS: u64 = 60;
+    let secs = match v {
+        // A value start-up did not accept never gets this far (see `preflight_config`).
+        Some(v) => v.trim().parse::<u64>().unwrap_or(DEFAULT_SECS),
+        None => DEFAULT_SECS,
+    };
+    (secs > 0).then(|| std::time::Duration::from_secs(secs))
+}
+
+/// Starts the re-check thread, unless it is switched off or there is nothing it could change.
+pub(crate) fn spawn_recheck() {
+    let Some(every) = recheck_interval() else {
+        return;
+    };
+    let _ = std::thread::Builder::new()
+        .name("posture-recheck".into())
+        .spawn(move || recheck_loop(every));
+}
+
+/// One database's state between re-checks.
+#[derive(Default)]
+struct Watched {
+    /// `Some(true)` once a reader was seen first; `Some(false)` when the first look found more.
+    baseline_reader: Option<bool>,
+    /// What it gained since, while it has.
+    gained: Option<String>,
+}
+
+impl Watched {
+    /// Folds in one successful evaluation and returns whether this database has drifted.
+    fn observe(&mut self, user: &str, problems: &[String]) -> bool {
+        match self.baseline_reader {
+            None => self.baseline_reader = Some(problems.is_empty()),
+            Some(true) => {
+                self.gained = (!problems.is_empty())
+                    .then(|| format!("the role {} {}", user, problems.join("; ")));
+            }
+            Some(false) => {}
+        }
+        self.gained.is_some()
+    }
+}
+
+fn recheck_loop(every: std::time::Duration) {
+    let names = crate::configured_databases();
+    let dbs: Vec<Option<String>> = if names.len() <= 1 {
+        vec![None]
+    } else {
+        names.into_iter().map(Some).collect()
+    };
+    let mut state: Vec<Watched> = dbs.iter().map(|_| Watched::default()).collect();
+    let mut first = true;
+    loop {
+        if !first {
+            std::thread::sleep(every);
+        }
+        first = false;
+        for (db, w) in dbs.iter().zip(state.iter_mut()) {
+            // A database that does not answer keeps its last verdict: being unreachable is not
+            // evidence either way, and queries fail on their own while it lasts.
+            let Ok(facts) = evaluate(db.as_deref()) else {
+                continue;
+            };
+            let problems = facts.excessive();
+            let fresh = w.baseline_reader.is_none();
+            w.observe(&facts.user, &problems);
+            if fresh && !problems.is_empty() {
+                eprintln!(
+                    "Posture re-check: the role {} is already more than a reader at start-up, so \
+                     the re-check will not refuse queries because of it.",
+                    facts.user
+                );
+            }
+        }
+        let gained: Vec<String> = state.iter().filter_map(|w| w.gained.clone()).collect();
+        set_drift(&gained);
+    }
+}
+
+/// Records a transition, once: on stderr and in the audit chain.
+fn set_drift(gained: &[String]) {
+    static SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let now = !gained.is_empty();
+    // The override that lets a writable role serve a network covers a role that BECOMES writable
+    // too: the change is still reported and recorded, but nothing is refused.
+    let accepted = hatch("MCP_ALLOW_EXCESSIVE_ROLE");
+    DRIFT.store(now && !accepted, std::sync::atomic::Ordering::SeqCst);
+    let was = SEEN.swap(now, std::sync::atomic::Ordering::SeqCst);
+    if now && !was {
+        eprintln!(
+            "POSTURE CHANGED — {}. {}",
+            gained.join("; "),
+            if accepted {
+                "MCP_ALLOW_EXCESSIVE_ROLE=i-accept-the-risk is set, so serving continues."
+            } else {
+                "Data requests are refused and /ready answers 503 until the role is a reader again."
+            }
+        );
+        let mut extra = serde_json::Map::new();
+        extra.insert("gained".into(), json!(gained));
+        crate::audit_extra("server", "posture_changed", None, extra);
+    } else if was && !now {
+        eprintln!("Posture re-check: the role is a reader again; serving resumes.");
+        crate::audit_extra("server", "posture_restored", None, serde_json::Map::new());
+    }
+}
+
 /// `Err` while the start-up check has not completed on an exposed listener.
 pub(crate) fn serving_blocked() -> Option<&'static str> {
-    if *PENDING.read().unwrap() {
+    if drifted() {
+        Some(DRIFT_REFUSAL)
+    } else if *PENDING.read().unwrap() {
         Some("the server has not yet been able to check what the database role is allowed to do, and does not serve queries until it has")
     } else if crate::startup::redaction_unverified() {
         Some("MCP_REDACT_REQUIRE_REVOKE=1 and the database has not yet been checked for redacted columns the role can still read, so no queries are served until it has")
@@ -850,6 +992,43 @@ mod tests {
             ..Default::default()
         };
         assert!(f.excessive().is_empty());
+    }
+
+    #[test]
+    fn the_recheck_runs_every_minute_unless_told_otherwise() {
+        use std::time::Duration;
+        assert_eq!(recheck_interval_from(None), Some(Duration::from_secs(60)));
+        assert_eq!(
+            recheck_interval_from(Some("5")),
+            Some(Duration::from_secs(5))
+        );
+        assert_eq!(
+            recheck_interval_from(Some(" 0 ")),
+            None,
+            "0 switches it off"
+        );
+    }
+
+    /// B4: `GRANT INSERT` after start-up went unnoticed until a restart. A reader that gains a write
+    /// privilege is flagged, and cleared again when the grant is revoked; a role that was already
+    /// more than a reader at start-up (allowed over stdio and loopback) is the accepted baseline.
+    #[test]
+    fn a_reader_that_gains_a_privilege_is_flagged_and_cleared() {
+        let grant =
+            vec!["can write to 1 of the 9 tables examined (for example public.staff)".into()];
+        let mut w = Watched::default();
+        assert!(!w.observe("mcp_ro", &[]), "first look is the baseline");
+        assert!(!w.observe("mcp_ro", &[]));
+        assert!(
+            w.observe("mcp_ro", &grant),
+            "a GRANT after start-up must be flagged"
+        );
+        assert!(w.gained.as_deref().unwrap().contains("public.staff"));
+        assert!(!w.observe("mcp_ro", &[]), "a REVOKE must clear it");
+
+        let mut dev = Watched::default();
+        assert!(!dev.observe("postgres", &["is a superuser".into()]));
+        assert!(!dev.observe("postgres", &["is a superuser".into()]));
     }
 }
 
