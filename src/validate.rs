@@ -2674,8 +2674,6 @@ fn known_call_size(name: &str, args: &[&Expr], b: &[u64]) -> Result<Option<u64>,
         | "strip"
         | "string_to_array"
         | "regexp_split_to_array"
-        | "regexp_match"
-        | "regexp_matches"
         | "regexp_split_to_table"
         | "string_to_table"
         | "parse_ident"
@@ -2696,6 +2694,32 @@ fn known_call_size(name: &str, args: &[&Expr], b: &[u64]) -> Result<Option<u64>,
         "concat_ws" => arg(0)
             .saturating_mul(n.saturating_sub(2))
             .saturating_add(sum_of(b.get(1..).unwrap_or(&[]))),
+        // regexp_match(es)(s, pattern ..): one array per match holding every capture group, and a
+        // group can hold the whole input: the input times the groups (+1 for the whole match).
+        // The groups are counted as `(` in the pattern; a pattern that is not a literal is
+        // counted as if every byte of it opened a group.
+        "regexp_match" | "regexp_matches" => {
+            let groups = args
+                .get(1)
+                .map(|p| {
+                    let texts = literal_texts(p);
+                    if texts.is_empty() {
+                        arg(1)
+                    } else {
+                        texts
+                            .iter()
+                            .map(|t| t.matches('(').count() as u64)
+                            .max()
+                            .unwrap_or(0)
+                    }
+                })
+                .unwrap_or(0)
+                .saturating_add(1);
+            arg(0)
+                .saturating_add(16)
+                .saturating_mul(groups)
+                .saturating_add(SMALL)
+        }
         // regexp_replace(s, pattern, replacement ..): at most one match per position, each
         // replaced by the replacement, whose `\N` references can each bring a whole match back
         // ts_headline([config,] document, query [, options]): the document, with the start and
@@ -7115,6 +7139,21 @@ mod review_0114_tests {
         // a digest is a word, not a number
         allowed("SELECT md5('x') = 'd41d8cd98f00b204e9800998ecf8427e'");
         allowed("SELECT '[1e3, 2.5e-2]'::jsonb, 1e10, '1e5'::numeric");
+    }
+
+    /// regexp_match returns every capture group, and each can hold the whole input: 2000 groups
+    /// over 400 kB is 800 MB.
+    #[test]
+    fn regexp_match_is_the_input_times_its_groups() {
+        refused(
+            "SELECT length(regexp_match(repeat('x',400000), \
+             repeat('(',2000)||'.*'||repeat(')',2000))::text)",
+        );
+        refused("SELECT regexp_matches(repeat('x', 500000), '((((((((((((((((((((.*))))))))))))))))))))')");
+        refused("SELECT regexp_match(repeat('x', 400000), upper('(.*)'))");
+        allowed("SELECT regexp_match('2024-01-05', '(\\d+)-(\\d+)-(\\d+)')");
+        allowed("SELECT regexp_matches('a1b2', '([a-z])(\\d)', 'g')");
+        allowed("SELECT regexp_match(name, repeat('(', 2000) || '.*' || repeat(')', 2000)) FROM t");
     }
 
     // END review_0114_tests
