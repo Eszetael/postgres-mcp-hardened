@@ -84,17 +84,29 @@ pub(crate) fn run_stdio() {
             Ok(_) if blocked.is_some() => {
                 json!({"error": {"code": -32000, "message": blocked.unwrap_or_default()}})
             }
-            Ok(guards) => {
-                let r = handle_request(&req);
-                drop(guards);
-                r
-            }
+            Ok(guards) => run_bounded(&req, guards),
             Err(rej) => pipeline::rejection_response(&rej, id.clone()),
         };
         resp["jsonrpc"] = serde_json::Value::String("2.0".into());
         resp["id"] = id;
         emit(resp, &mut stdout);
     }
+}
+
+/// Runs one stdio request on its own thread and waits at most [`pipeline::request_budget`] for it.
+///
+/// A thread blocked on a database that does not answer cannot be cancelled from outside, so it is
+/// left to finish on its own; it keeps the gates it passed (its share of the pool and the client's
+/// in-flight slot), which is what stops a hung database from collecting an unbounded number of
+/// abandoned threads: once those are used up, new requests are refused at once rather than queued.
+fn run_bounded(req: &Value, guards: pipeline::Guards) -> Value {
+    let req = req.clone();
+    let caller = pipeline::stdio_caller();
+    pipeline::run_with_budget(pipeline::request_budget(), "stdio", move || {
+        let _guards = guards;
+        let _scope = audit_log::set_caller(Some(caller));
+        handle_request(&req)
+    })
 }
 
 // --- HTTP TRANSPORT ---
@@ -566,15 +578,25 @@ pub(crate) async fn mcp_handler(
         )
             .into_response();
     }
-    let mut resp = tokio::task::spawn_blocking(move || {
+    let work = tokio::task::spawn_blocking(move || {
         let _permit = permit; // released when the WORK ends, not when the client disconnects
         let _slot = slot;
         let _who = set_caller(caller); // identity visible to the audit on this thread
         let _rev = protocol::set_request_rev(wire_rev);
         handle_request(&req_logic)
-    })
-    .await
-    .unwrap_or_else(|_| json!({ "error": { "code": -32603, "message": "internal task error" } }));
+    });
+    // The same bound stdio has: an answer, rather than a socket the connection clock closes later
+    // with nothing in it. The work itself keeps its permit until it ends (see above).
+    let budget = pipeline::request_budget();
+    let mut resp = match tokio::time::timeout(budget, work).await {
+        Ok(r) => r.unwrap_or_else(
+            |_| json!({ "error": { "code": -32603, "message": "internal task error" } }),
+        ),
+        Err(_) => {
+            audit("http", "timeout", None);
+            pipeline::timeout_response(budget)
+        }
+    };
 
     // 3. Fill in the JSON-RPC fields
     resp["jsonrpc"] = serde_json::Value::String("2.0".into());

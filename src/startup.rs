@@ -656,7 +656,7 @@ fn part_of(b: &[char], from: usize, to: usize) -> String {
 
 /// `statement_timeout` as PostgreSQL reads it, in milliseconds: a bare number is milliseconds, and
 /// the units are ms, s, min, h and d. `None` for anything else.
-fn statement_timeout_ms(v: &str) -> Option<u64> {
+pub(crate) fn statement_timeout_ms(v: &str) -> Option<u64> {
     let v = v.trim();
     let split = v.find(|c: char| !c.is_ascii_digit()).unwrap_or(v.len());
     let (num, unit) = v.split_at(split);

@@ -274,7 +274,7 @@ pub(crate) async fn ready_handler() -> impl axum::response::IntoResponse {
     }
     // pool.get() is blocking (r2d2/postgres block_on) and panics from an async handler
     // ("runtime within runtime"), so the DB check goes through spawn_blocking.
-    let res = tokio::task::spawn_blocking(|| match pool_for(None) {
+    let check = tokio::task::spawn_blocking(|| match pool_for(None) {
         // get_timeout, not get(): with a busy pool the probe must answer "not ready" within a second
         // rather than hang until connection_timeout — otherwise the orchestrator restarts the container
         // mid-attack and deepens the outage.
@@ -283,15 +283,18 @@ pub(crate) async fn ready_handler() -> impl axum::response::IntoResponse {
             .map(|_| ())
             .map_err(|e| e.to_string()),
         Err(e) => Err(e.clone()),
-    })
-    .await;
+    });
+    // get_timeout bounds the wait for a slot, not the validity check on the connection it hands out:
+    // against a paused database that check waits on the socket for ever, and the probe never
+    // answered (B4: `/ready` gave no response during a five-minute `docker pause`).
+    let res = tokio::time::timeout(std::time::Duration::from_secs(3), check).await;
     match res {
-        Ok(Ok(())) => (axum::http::StatusCode::OK, "ready"),
-        Ok(Err(_)) => (
+        Ok(Ok(Ok(()))) => (axum::http::StatusCode::OK, "ready"),
+        Ok(Ok(Err(_))) | Err(_) => (
             axum::http::StatusCode::SERVICE_UNAVAILABLE,
             "db unavailable",
         ),
-        Err(_) => (
+        Ok(Err(_)) => (
             axum::http::StatusCode::SERVICE_UNAVAILABLE,
             "internal error",
         ),

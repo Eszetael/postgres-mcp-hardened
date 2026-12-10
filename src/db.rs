@@ -251,6 +251,9 @@ pub(crate) static PG_POOLS: Lazy<Result<Vec<(String, PgPool)>, String>> = Lazy::
     Ok(out)
 });
 
+/// How long a request waits for a pooled connection before it is told the pool is busy.
+pub(crate) const POOL_GET_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 pub(crate) fn build_pool(url: &str) -> Result<PgPool, String> {
     let mut config = normalize_sslmode(url)
         .parse::<postgres::Config>()
@@ -270,7 +273,7 @@ pub(crate) fn build_pool(url: &str) -> Result<PgPool, String> {
     Ok(Pool::builder()
         .max_size(MAX_DB_CONNS)
         .min_idle(Some(0))
-        .connection_timeout(std::time::Duration::from_secs(5))
+        .connection_timeout(POOL_GET_TIMEOUT)
         .build_unchecked(mgr))
 }
 
