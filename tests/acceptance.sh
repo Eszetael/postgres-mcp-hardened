@@ -1829,8 +1829,8 @@ env DATABASE_URL="$RURL" MCP_ADDR=127.0.0.1:$GPORT MCP_RATE_RPM=0 MCP_POSTURE_RE
 GPID=$!; sleep 2
 gq(){ curl -s -m 20 -H content-type:application/json "http://127.0.0.1:$GPORT/mcp" -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"query","arguments":{"sql":"SELECT count(*) FROM customers"}}}'; }
 docker exec -i acc_pg psql -U postgres -qc "GRANT INSERT ON customers TO acc_reader" >/dev/null
-r=""; for _ in $(seq 1 20); do r=$(gq); case "$r" in *"has since gained more"*) break;; esac; sleep 0.5; done
-case "$r" in *"has since gained more"*) ok "a role that gains INSERT after start-up stops being served";; *) no "GRANT after start-up went unnoticed" "$(printf '%s' "$r" | head -c 200)";; esac
+r=""; for _ in $(seq 1 20); do r=$(gq); case "$r" in *"has gained privileges since"*) break;; esac; sleep 0.5; done
+case "$r" in *"has gained privileges since"*) ok "a role that gains INSERT after start-up stops being served";; *) no "GRANT after start-up went unnoticed" "$(printf '%s' "$r" | head -c 200)";; esac
 [ "$(curl -s -m 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:$GPORT/ready)" = 503 ] && ok "and /ready answers 503 meanwhile" || no "/ready stayed ready with a writable role" ""
 grep -q "public.customers" /tmp/acc_drift_$$.log && ok "the log names the table it can now write to" || no "drift message names no table" "$(grep POSTURE /tmp/acc_drift_$$.log)"
 docker exec -i acc_pg psql -U postgres -qc "REVOKE INSERT ON customers FROM acc_reader" >/dev/null
