@@ -1899,17 +1899,11 @@ fn size_of_uncached(expr: &Expr) -> Result<Sz, String> {
         Expr::Subquery(q) => subquery_size(q, expr)?,
         Expr::Tuple(v) => {
             let parts = v.iter().map(size_of).collect::<Result<Vec<_>, _>>()?;
-            gate(&parts, |b| {
-                sum_of(b).saturating_add(16u64.saturating_mul(b.len() as u64))
-            })
+            gate(&parts, composite_text_size)
         }
         Expr::Array(a) => {
             let parts = a.elem.iter().map(size_of).collect::<Result<Vec<_>, _>>()?;
-            gate(&parts, |b| {
-                sum_of(b)
-                    .saturating_add(8u64.saturating_mul(b.len() as u64))
-                    .saturating_add(24)
-            })
+            gate(&parts, composite_text_size)
         }
         Expr::Interval(i) => gate(&[size_of(&i.value)?], |b| b[0].saturating_add(16)),
         // Everything else is either a grouping construct, which is not a value, or syntax
@@ -2024,6 +2018,16 @@ fn padded_size(dt: &sqlparser::ast::DataType, inner: u64) -> u64 {
         D::Bytea => inner.saturating_mul(2).saturating_add(2),
         other => inner.saturating_add(pad(other)),
     }
+}
+
+/// An array or a row, as text: every element may be quoted with its quotes and backslashes
+/// doubled, plus quotes and a separator, so each level of nesting can double the size
+/// (`ARRAY[ARRAY['"']::text]::text`, 29 levels from one character ran PostgreSQL 17 out of 1 GB).
+fn composite_text_size(b: &[u64]) -> u64 {
+    sum_of(b)
+        .saturating_mul(2)
+        .saturating_add(3u64.saturating_mul(b.len() as u64))
+        .saturating_add(24)
 }
 
 /// A binary operator's result, from its operands' sizes.
@@ -2581,8 +2585,6 @@ fn known_call_size(name: &str, args: &[&Expr], b: &[u64]) -> Result<Option<u64>,
         | "array_append"
         | "array_prepend"
         | "array_remove"
-        | "array"
-        | "row"
         | "numrange"
         | "int4range"
         | "int8range"
@@ -2617,6 +2619,7 @@ fn known_call_size(name: &str, args: &[&Expr], b: &[u64]) -> Result<Option<u64>,
         | "dmetaphone"
         | "dmetaphone_alt" => lin(1),
         "generate_series" => max.saturating_add(SMALL),
+        "array" | "row" => composite_text_size(b),
         // case mapping and quoting: at most about twice the input
         "upper"
         | "lower"
@@ -7166,6 +7169,18 @@ mod review_0114_tests {
         refused("SELECT length(repeat(B'1'::bit(4000000)::text, 3))");
         refused("SELECT length(repeat('x', 5000000)::bytea::text)");
         allowed("SELECT B'101'::bit(8), 'abc'::bytea, X'FF'");
+    }
+
+    /// Each level of an array or a row shown as text can double the quoting.
+    #[test]
+    fn nested_arrays_and_rows_double_their_quoting() {
+        let nest = |open: &str, close: &str, n: usize| {
+            format!("SELECT length({}'\"'{})", open.repeat(n), close.repeat(n))
+        };
+        refused(&nest("ARRAY[", "]::text", 29));
+        refused(&nest("ROW(", ")::text", 29));
+        allowed(&nest("ARRAY[", "]::text", 5));
+        allowed("SELECT ARRAY[1, 2, 3], ROW(1, 'a'), ARRAY[ARRAY[1, 2], ARRAY[3, 4]]");
     }
 
     // END review_0114_tests
