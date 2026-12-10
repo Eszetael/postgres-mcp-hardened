@@ -550,6 +550,19 @@ fn audit_record_at(
     //    take 5 and 6 and then write 6 before 5 (the chain itself stayed valid), which the verifier
     //    reported as "entries were removed", and a restart after a crash re-issued 6. A false
     //    TAMPERED teaches the operator to ignore the real one.
+    // A record written by a request's worker claims the right to deliver its result — unless the
+    // transport already gave up waiting, in which case the record says the work finished after the
+    // client was told it timed out, rather than claiming a result was handed out.
+    let mut extra = extra;
+    let mut decision = decision;
+    let request = REQUEST.with(|r| r.borrow().clone());
+    if let Some(d) = &request {
+        extra.insert("request_id".into(), Value::String(d.id.clone()));
+        if tool != "server" && !d.claim() {
+            extra.insert("decision_before_timeout".into(), json!(decision));
+            decision = "completed_after_timeout";
+        }
+    }
     let mut prev_guard = AUDIT_PREV.lock().unwrap_or_else(|p| p.into_inner());
     let seq = AUDIT_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
     let key = audit_key();
@@ -926,6 +939,89 @@ pub(crate) fn current_caller() -> Option<String> {
     CALLER.with(|c| c.borrow().clone())
 }
 
+// --- who answers a request: the worker, or the transport that stopped waiting for it ---
+//
+// A transport waits a bounded time for its worker (see `pipeline::request_budget`). Before the
+// 0.1.14 review the two did not agree on who won: the transport recorded `timeout`, with no caller
+// and no statement fingerprint, and the abandoned worker later recorded `query allowed` for a
+// result nobody received. Now exactly one of them wins, by compare-and-swap on a shared state, and
+// every record of the request carries the same `request_id`.
+
+const PENDING: u8 = 0;
+const DELIVERED: u8 = 1;
+const ABANDONED: u8 = 2;
+const ABANDONED_RECORDED: u8 = 3;
+
+/// One request's delivery state, shared by the worker and the transport waiting for it.
+#[derive(Clone)]
+pub(crate) struct Delivery {
+    pub(crate) id: String,
+    state: std::sync::Arc<std::sync::atomic::AtomicU8>,
+}
+
+impl Delivery {
+    pub(crate) fn new() -> Self {
+        Delivery {
+            id: uuid::Uuid::new_v4().simple().to_string()[..16].to_string(),
+            state: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(PENDING)),
+        }
+    }
+
+    fn cas(&self, from: u8, to: u8) -> Result<u8, u8> {
+        self.state
+            .compare_exchange(from, to, Ordering::SeqCst, Ordering::SeqCst)
+    }
+
+    /// The worker's claim, made when it writes the request's record: true = it will deliver.
+    fn claim(&self) -> bool {
+        match self.cas(PENDING, DELIVERED) {
+            Ok(_) | Err(DELIVERED) => true,
+            Err(ABANDONED) => {
+                let _ = self.cas(ABANDONED, ABANDONED_RECORDED);
+                false
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// The transport gives up: true when it did so before the worker claimed the result, and the
+    /// client gets the timeout; false when the worker won and its answer is on the way.
+    pub(crate) fn abandon(&self) -> bool {
+        self.cas(PENDING, ABANDONED).is_ok()
+    }
+
+    /// The worker has its answer: true = send it. An abandoned request whose handler wrote no
+    /// record of its own gets one here, so the late completion is never silent.
+    pub(crate) fn finish(&self, tool: &str) -> bool {
+        match self.cas(PENDING, DELIVERED) {
+            Ok(_) | Err(DELIVERED) => true,
+            Err(ABANDONED) => {
+                if self.cas(ABANDONED, ABANDONED_RECORDED).is_ok() {
+                    audit(tool, "completed_after_timeout", None);
+                }
+                false
+            }
+            Err(_) => false,
+        }
+    }
+}
+
+thread_local! {
+    static REQUEST: std::cell::RefCell<Option<Delivery>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Marks this thread as working for one request until the scope ends.
+pub struct RequestScope;
+impl Drop for RequestScope {
+    fn drop(&mut self) {
+        REQUEST.with(|r| *r.borrow_mut() = None);
+    }
+}
+pub(crate) fn set_request(d: Delivery) -> RequestScope {
+    REQUEST.with(|r| *r.borrow_mut() = Some(d));
+    RequestScope
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1164,6 +1260,62 @@ mod tests {
                 "sequence gap after a failed write"
             );
         }
+    }
+
+    /// 0.1.14 review, item 7: an abandoned worker recorded `query allowed` after the transport had
+    /// recorded `timeout`. Exactly one side wins; the loser's record says what really happened, and
+    /// both carry the request id.
+    #[test]
+    fn a_request_is_either_delivered_or_recorded_as_completed_after_its_timeout() {
+        let dir = std::env::temp_dir().join(format!("deliv-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("a.log");
+        std::fs::remove_file(&log).ok();
+        let _g = LOG_ENV.lock().unwrap_or_else(|p| p.into_inner());
+        std::env::set_var("MCP_AUDIT_LOG", &log);
+        let path = Some(log.to_string_lossy().to_string());
+        let m = serde_json::Map::new;
+
+        // The worker writes its record first: it has claimed the result, the transport cannot abandon.
+        let won = Delivery::new();
+        {
+            let _r = set_request(won.clone());
+            audit_record_at(path.clone(), "query", "allowed", Some("SELECT 1"), m()).unwrap();
+        }
+        assert!(!won.abandon(), "the transport abandoned a claimed result");
+        assert!(won.finish("query"));
+
+        // The transport gave up first: the worker's late record is not an `allowed`.
+        let lost = Delivery::new();
+        assert!(lost.abandon());
+        {
+            let _r = set_request(lost.clone());
+            audit_record_at(path.clone(), "query", "allowed", Some("SELECT 1"), m()).unwrap();
+            assert!(
+                !lost.finish("query"),
+                "an abandoned result must not be sent"
+            );
+        }
+        std::env::remove_var("MCP_AUDIT_LOG");
+        let body = std::fs::read_to_string(&log).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+        let mine = |id: &str| -> Vec<Value> {
+            body.lines()
+                .map(|l| serde_json::from_str::<Value>(l).unwrap())
+                .filter(|v| v["request_id"] == id)
+                .collect()
+        };
+        let w = mine(&won.id);
+        assert_eq!(w.len(), 1);
+        assert_eq!(w[0]["decision"], "allowed");
+        let l = mine(&lost.id);
+        assert_eq!(
+            l.len(),
+            1,
+            "exactly one record for the abandoned request: {l:?}"
+        );
+        assert_eq!(l[0]["decision"], "completed_after_timeout");
+        assert_eq!(l[0]["decision_before_timeout"], "allowed");
     }
 
     #[test]

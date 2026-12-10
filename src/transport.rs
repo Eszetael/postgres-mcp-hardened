@@ -102,7 +102,8 @@ pub(crate) fn run_stdio() {
 fn run_bounded(req: &Value, guards: pipeline::Guards) -> Value {
     let req = req.clone();
     let caller = pipeline::stdio_caller();
-    pipeline::run_with_budget(pipeline::request_budget(), "stdio", move || {
+    let who = pipeline::Waiter::of(&req, Some(caller.clone()));
+    pipeline::run_with_budget(pipeline::request_budget(), "stdio", who, move || {
         let _guards = guards;
         let _scope = audit_log::set_caller(Some(caller));
         handle_request(&req)
@@ -578,24 +579,35 @@ pub(crate) async fn mcp_handler(
         )
             .into_response();
     }
-    let work = tokio::task::spawn_blocking(move || {
+    let who = pipeline::Waiter::of(&req, caller.clone());
+    let delivery = audit_log::Delivery::new();
+    let d = delivery.clone();
+    let tool = who.tool.clone();
+    let mut work = tokio::task::spawn_blocking(move || {
         let _permit = permit; // released when the WORK ends, not when the client disconnects
         let _slot = slot;
         let _who = set_caller(caller); // identity visible to the audit on this thread
         let _rev = protocol::set_request_rev(wire_rev);
-        handle_request(&req_logic)
+        let _req = audit_log::set_request(d.clone());
+        let r = handle_request(&req_logic);
+        // `None`: the transport gave up first, and the worker has recorded the late completion.
+        d.finish(&tool).then_some(r)
     });
     // The same bound stdio has: an answer, rather than a socket the connection clock closes later
     // with nothing in it. The work itself keeps its permit until it ends (see above).
     let budget = pipeline::request_budget();
-    let mut resp = match tokio::time::timeout(budget, work).await {
-        Ok(r) => r.unwrap_or_else(
-            |_| json!({ "error": { "code": -32603, "message": "internal task error" } }),
-        ),
-        Err(_) => {
-            audit("http", "timeout", None);
+    let internal = || json!({ "error": { "code": -32603, "message": "internal task error" } });
+    let mut resp = match tokio::time::timeout(budget, &mut work).await {
+        Ok(r) => r.ok().flatten().unwrap_or_else(internal),
+        Err(_) if delivery.abandon() => {
+            who.record_timeout("http", &delivery);
             pipeline::timeout_response(budget)
         }
+        // The worker claimed the result just before the budget ran out: it is on its way.
+        Err(_) => match tokio::time::timeout(budget, &mut work).await {
+            Ok(r) => r.ok().flatten().unwrap_or_else(internal),
+            Err(_) => pipeline::timeout_response(budget),
+        },
     };
 
     // 3. Fill in the JSON-RPC fields

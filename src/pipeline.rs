@@ -145,13 +145,21 @@ pub(crate) fn timeout_response(budget: Duration) -> Value {
 pub(crate) fn run_with_budget(
     budget: Duration,
     transport: &str,
+    who: Waiter,
     work: impl FnOnce() -> Value + Send + 'static,
 ) -> Value {
     let (tx, rx) = std::sync::mpsc::channel();
+    let delivery = crate::audit_log::Delivery::new();
+    let d = delivery.clone();
+    let tool = who.tool.clone();
     let spawned = std::thread::Builder::new()
         .name(format!("{transport}-request"))
         .spawn(move || {
-            let _ = tx.send(work());
+            let _req = crate::audit_log::set_request(d.clone());
+            let r = work();
+            if d.finish(&tool) {
+                let _ = tx.send(r);
+            }
         });
     if spawned.is_err() {
         return json!({ "error": { "code": -32603, "message": "internal error: cannot start a worker thread" } });
@@ -159,13 +167,56 @@ pub(crate) fn run_with_budget(
     match rx.recv_timeout(budget) {
         Ok(r) => r,
         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-            audit(transport, "timeout", None);
-            timeout_response(budget)
+            if delivery.abandon() {
+                who.record_timeout(transport, &delivery);
+                return timeout_response(budget);
+            }
+            // The worker claimed the result a moment before the budget ran out: it is on its way.
+            rx.recv_timeout(budget)
+                .unwrap_or_else(|_| timeout_response(budget))
         }
         // The work panicked: the thread is gone and so is its answer.
         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
             json!({ "error": { "code": -32603, "message": "internal error" } })
         }
+    }
+}
+
+/// What the waiting side knows about a request, for its `timeout` record: the same caller and
+/// statement fingerprint the worker's record would have carried.
+#[derive(Clone, Default)]
+pub(crate) struct Waiter {
+    pub(crate) caller: Option<String>,
+    pub(crate) sql: Option<String>,
+    pub(crate) tool: String,
+}
+
+impl Waiter {
+    pub(crate) fn of(req: &Value, caller: Option<String>) -> Self {
+        let params = req.get("params");
+        let tool = match req.get("method").and_then(|m| m.as_str()) {
+            Some("tools/call") => params
+                .and_then(|p| p.get("name"))
+                .and_then(|n| n.as_str())
+                .unwrap_or("tools/call")
+                .to_string(),
+            Some(m) => m.to_string(),
+            None => "-".into(),
+        };
+        let sql = params
+            .and_then(|p| p.get("arguments"))
+            .and_then(|a| a.get("sql"))
+            .and_then(|s| s.as_str())
+            .map(String::from);
+        Waiter { caller, sql, tool }
+    }
+
+    pub(crate) fn record_timeout(&self, transport: &str, d: &crate::audit_log::Delivery) {
+        let _who = crate::audit_log::set_caller(self.caller.clone());
+        let mut extra = serde_json::Map::new();
+        extra.insert("request_id".into(), json!(d.id));
+        extra.insert("transport".into(), json!(transport));
+        crate::audit_extra(&self.tool, "timeout", self.sql.as_deref(), extra);
     }
 }
 
@@ -233,10 +284,15 @@ mod tests {
     #[test]
     fn work_that_never_answers_gets_an_error_within_the_budget() {
         let started = std::time::Instant::now();
-        let r = run_with_budget(Duration::from_millis(200), "test", || {
-            std::thread::sleep(Duration::from_secs(30));
-            json!({ "result": "too late" })
-        });
+        let r = run_with_budget(
+            Duration::from_millis(200),
+            "test",
+            Waiter::default(),
+            || {
+                std::thread::sleep(Duration::from_secs(30));
+                json!({ "result": "too late" })
+            },
+        );
         assert!(
             started.elapsed() < Duration::from_secs(5),
             "waited past the budget"
@@ -244,7 +300,12 @@ mod tests {
         let msg = r["error"]["message"].as_str().unwrap_or_default();
         assert!(msg.contains("no answer from the database"), "{r}");
         // Work that answers in time is returned as it is.
-        let r = run_with_budget(Duration::from_secs(5), "test", || json!({ "result": 1 }));
+        let r = run_with_budget(
+            Duration::from_secs(5),
+            "test",
+            Waiter::default(),
+            || json!({ "result": 1 }),
+        );
         assert_eq!(r, json!({ "result": 1 }));
     }
 
