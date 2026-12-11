@@ -164,10 +164,10 @@ hidden, in [`THREAT_MODEL.md`](THREAT_MODEL.md).
 
 ## Latest release
 
-Version 0.1.13 closes the bypasses found in 0.1.12 and older ([GHSA-v95g-m94v-r9fq](https://github.com/Eszetael/postgres-mcp-hardened/security/advisories/GHSA-v95g-m94v-r9fq), Moderate 5.4):
-a redaction equality oracle through `USING`/`NATURAL` joins, the `ONLY` and `t *` raw-storage bypass, `TABLE v` slipping past `MCP_ALLOW_SCHEMAS`,
-and size-estimate bypasses through other integer spellings. Constant-folding amplification is still only partly covered; the structural fix is planned for 0.1.14
-([`THREAT_MODEL.md`](THREAT_MODEL.md) residual risks). Details, with every query, in [`CHANGELOG.md`](CHANGELOG.md#0113--2026-12-09--sqlparser-064); if you run 0.1.12 or older, upgrade.
+Version 0.1.14 is the readiness release. The audit log is fail-closed by default (`MCP_AUDIT_FAIL_OPEN=1` restores the old behaviour), and the role is re-checked every 60 s,
+refusing data requests once it gains new privileges. The constant-folding size check is now a model over every constant subtree; it needs a memory limit on the database as a backstop.
+Behaviour change: user-defined and extension functions called with only constant arguments are refused unless listed in `MCP_ALLOW_FUNCTIONS`. The most recent advisory is
+[GHSA-v95g-m94v-r9fq](https://github.com/Eszetael/postgres-mcp-hardened/security/advisories/GHSA-v95g-m94v-r9fq) (0.1.12 and older). Details in [`CHANGELOG.md`](CHANGELOG.md#0114--2026-12-11--readiness); upgrade from 0.1.13 and older.
 
 ## `postgres-mcp-hardened` vs the archived original
 
