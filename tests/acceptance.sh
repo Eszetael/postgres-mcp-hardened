@@ -1800,7 +1800,7 @@ section "Failures at run time end in a refusal, not in silence (0.1.14)"
 # to a pipe, which the limit does not cover.
 FAUD=/tmp/acc_full_$$.log; rm -f "$FAUD" "$FAUD.hwm"
 FPORT=$((PORT+1))
-( trap '' XFSZ; ulimit -f 8; exec env DATABASE_URL="$RURL" MCP_ADDR=127.0.0.1:$FPORT MCP_RATE_RPM=0 \
+( trap '' XFSZ; ulimit -S -f 8; exec env DATABASE_URL="$RURL" MCP_ADDR=127.0.0.1:$FPORT MCP_RATE_RPM=0 \
     MCP_AUDIT_LOG="$FAUD" MCP_POSTURE_RECHECK_SECS=0 "$BIN" ) > >(cat > /tmp/acc_full_$$.err) 2>&1 &
 FPID=$!; sleep 2
 fq(){ curl -s -m 20 -H content-type:application/json "http://127.0.0.1:$FPORT/mcp" -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"query","arguments":{"sql":"SELECT count(*) FROM customers"}}}'; }
@@ -1815,10 +1815,14 @@ n_ok=$(grep '"tool":"query"' "$FAUD" | grep -c '"decision":"allowed"')
 v=$("$BIN" --verify-audit "$FAUD" 2>&1 | head -1)
 case "$v" in OK*) ok "the log left by a full disk has no torn line and verifies";; *) no "full disk broke the audit chain" "$v";; esac
 if command -v prlimit >/dev/null; then
-  prlimit --pid "$FPID" --fsize=unlimited
+  # Only the soft limit was lowered, so an unprivileged runner may raise it back.
+  if ! prlimit --pid "$FPID" --fsize=unlimited 2>/dev/null; then
+    echo "  SKIP recovery: prlimit could not raise the file-size limit here"
+  else
   r=$(fq); case "$r" in *'"count'*) ok "queries are answered again once a record can be written";; *) no "no recovery after the log became writable" "$(printf '%s' "$r" | head -c 200)";; esac
   v=$("$BIN" --verify-audit "$FAUD" 2>&1 | head -1)
   case "$v" in OK*) ok "and the chain still verifies after the recovery";; *) no "chain broken after recovery" "$v";; esac
+  fi
 else
   skip "recovery after the log became writable" "prlimit not installed"; skip "chain after recovery" "prlimit not installed"
 fi
