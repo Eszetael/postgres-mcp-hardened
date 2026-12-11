@@ -54,6 +54,24 @@ pub(crate) fn handle_request(req: &Value) -> Value {
     let _meta_rev = protocol::rev_from_meta(&params).map(|r| protocol::set_request_rev(Some(r)));
     let rev = protocol::current();
 
+    // Fail-closed audit (0.1.14): a method that can return data is not served while the log cannot
+    // be written, and its result is withheld if its own record failed to reach the file. Every
+    // handler writes its record before it returns (see `handle_query_tool`), so checking after the
+    // handler is checking before anything leaves the process.
+    let reaches_data = posture::method_reaches_data(Some(method));
+    let fail_closed = reaches_data && audit_log::audit_fail_closed();
+    if fail_closed && !audit_log::audit_probe_recovery() {
+        return audit_refusal();
+    }
+    let failures_before = audit_log::thread_audit_failures();
+    // Not before the posture re-check has a baseline to compare with (see `posture`). Here, on the
+    // worker thread, because establishing it queries the database synchronously.
+    if reaches_data {
+        if let Some(why) = posture::ensure_baseline() {
+            return json!({ "error": { "code": -32000, "message": why } });
+        }
+    }
+
     let resp = match method {
         "initialize" => handle_initialize(&params),
         // Required from 2026-07-28, and answered under every revision: a client may call it as a
@@ -79,8 +97,18 @@ pub(crate) fn handle_request(req: &Value) -> Value {
             json!({ "error": { "code": -32601, "message": format!("Method not found: {}", method) } })
         }
     };
+    if fail_closed && audit_log::thread_audit_failures() != failures_before {
+        return audit_refusal();
+    }
     // Applied once, at the edge, so no handler has to know which revision it is answering.
     protocol::decorate_result(resp, rev, method, &server_label())
+}
+
+/// The answer to a data request while the audit log cannot be written. A server condition, not a
+/// tool's verdict on the query, so it stays a JSON-RPC error under every revision.
+fn audit_refusal() -> Value {
+    METRICS.errors.fetch_add(1, Ordering::Relaxed);
+    json!({ "error": { "code": -32000, "message": audit_log::AUDIT_REFUSAL } })
 }
 
 /// What we are, which revisions we speak, and how safely we are connected.

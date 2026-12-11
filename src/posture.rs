@@ -32,9 +32,73 @@ pub(crate) struct RoleFacts {
     pub(crate) scanned: u64,
     pub(crate) sampled: bool,
     pub(crate) writable_examples: Vec<String>,
+    /// Every writable relation found (oid, name), so a re-check can tell a NEW write privilege
+    /// from one that was there at start-up.
+    pub(crate) writable_set: Vec<(u64, String)>,
+    /// Sequences the role may call `nextval` on (USAGE), which advances them.
+    pub(crate) sequence_usage: u64,
+    /// Schemas the role may create objects in.
+    pub(crate) create_schemas: Vec<String>,
+    /// CREATE on the current database (new schemas).
+    pub(crate) create_in_database: bool,
 }
 
+/// Privileges the write check does not count as writing, reported as notes (0.1.14 review, item 8).
+/// The read-only transaction and the validator stop each of them; a role meant only to read should
+/// not hold them either. `has_sequence_privilege` sits inside a CASE because the planner may call it
+/// before the relkind filter, and on anything that is not a sequence it raises 42809 — which made
+/// every check fail, and the fail-closed re-check refuse every query.
+const NOTES_SQL: &str = "SELECT \
+     (SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+       WHERE c.relkind = 'S' AND n.nspname NOT IN ('pg_catalog','information_schema') \
+         AND n.nspname NOT LIKE 'pg\\_%' \
+         AND CASE WHEN c.relkind = 'S' THEN has_sequence_privilege(c.oid, 'USAGE') END) \
+       AS seq_usage, \
+     (SELECT array_agg(nspname::text ORDER BY nspname) FROM pg_namespace \
+       WHERE nspname NOT IN ('pg_catalog','information_schema') AND nspname NOT LIKE 'pg\\_%' \
+         AND has_schema_privilege(oid, 'CREATE')) AS create_schemas, \
+     has_database_privilege(current_database(), 'CREATE') AS create_in_db";
+
 impl RoleFacts {
+    /// The facts as findings with stable keys, so two evaluations can be compared: the re-check
+    /// refuses on any key that was not in the baseline.
+    pub(crate) fn findings(&self) -> std::collections::BTreeMap<String, String> {
+        let mut m = std::collections::BTreeMap::new();
+        for (on, key, text) in [
+            (self.superuser, "attr:superuser", "is a superuser"),
+            (self.bypass_rls, "attr:bypassrls", "has BYPASSRLS"),
+            (self.create_db, "attr:createdb", "may create databases"),
+            (self.create_role, "attr:createrole", "may create roles"),
+            (self.replication, "attr:replication", "has REPLICATION"),
+        ] {
+            if on {
+                m.insert(key.to_string(), text.to_string());
+            }
+        }
+        for r in &self.dangerous_roles {
+            m.insert(format!("member:{r}"), format!("is a member of {r}"));
+        }
+        if self.sampled {
+            m.insert(
+                "sampled".into(),
+                "can no longer be checked in full (more relations than the scan covers)".into(),
+            );
+        }
+        // A superuser or a member of pg_write_all_data writes everything already; a table created
+        // later is not a new privilege for it.
+        let writes_all = self.superuser
+            || self
+                .dangerous_roles
+                .iter()
+                .any(|r| r == "pg_write_all_data");
+        if !writes_all {
+            for (oid, name) in &self.writable_set {
+                m.insert(format!("write:{oid}"), format!("{WRITE_FINDING}{name}"));
+            }
+        }
+        m
+    }
+
     /// Everything that makes this role more than a reader. Any one of these is enough to refuse a
     /// network listener: they differ in how the damage happens, not in whether it can.
     pub(crate) fn excessive(&self) -> Vec<String> {
@@ -63,7 +127,9 @@ impl RoleFacts {
         // are different statements, and only the second one justifies exposing a network listener.
         if self.sampled && self.writable == 0 {
             out.push(format!(
-                "may or may not be able to write: the check stopped at {} relations and this schema                  has more, so \"cannot write\" is something we did not verify",
+                "may or may not be able to write: the write check stopped after {} relations \
+                 with grants and this database has more, so \"cannot write\" is something we \
+                 did not verify",
                 self.scanned
             ));
         }
@@ -109,38 +175,32 @@ const MEMBERSHIPS_SQL: &str = "SELECT rolname FROM pg_roles \
        AND rolname <> current_user \
        AND pg_has_role(current_user, oid, 'MEMBER')";
 
-pub(crate) fn evaluate(db: Option<&str>) -> Result<RoleFacts, String> {
-    // `pg_roles`, deliberately, not `pg_authid`: `pg_authid` needs superuser, so basing the check on
-    // it would return "cannot tell" for exactly the least-privileged roles we most want to confirm.
-    const ROLE: &str = "SELECT current_user AS usr, rolsuper, rolbypassrls, rolcreatedb, \
-         rolcreaterole, rolreplication FROM pg_roles WHERE rolname = current_user";
-    // MEMBER, not USAGE. A role with NOINHERIT does not *hold* its groups' privileges until it runs
-    // SET ROLE — but it can run SET ROLE, so a USAGE test reports "safe" about a role that is one
-    // statement away from being unsafe. Asking about membership is asking the question that matters.
-    //
-    // Roles absent from older versions simply do not come back, so one query covers 13 through 17.
-    // Jedno zrodlo tresci — patrz `MEMBERSHIPS_SQL` wyzej.
-    const MEMBERSHIPS: &str = MEMBERSHIPS_SQL;
-    // Bounded: a schema with hundreds of thousands of relations must not turn a start-up check into
-    // an outage. When the bound is hit we say so rather than reporting a partial count as the whole.
-    //
-    // "Can write" is asked of EVERY role the connected one may become, not of `current_user` alone:
-    // a NOINHERIT role (the one `--setup-sql` generates) does not hold its groups' privileges until
-    // `SET ROLE`, and may run it, which is why the membership test above is MEMBER and not USAGE. The
-    // table test had the same blind spot and was left on `current_user`. It also looks at column
-    // privileges (`GRANT UPDATE (status)`), views (writable when simple), and sequences
-    // (`nextval`/`setval` change state), none of which `has_table_privilege` on a table sees.
-    //
-    // Not asked here: CREATE on a schema. On PostgreSQL 14 and older PUBLIC holds it on `public` by
-    // default, so a gate on it would call every stock install excessive; `--setup-sql` checks it.
-    const WRITABLE: &str = "WITH m AS ( \
+/// How many candidate relations the write check examines before it calls the rest a sample.
+pub(crate) const WRITE_SCAN_BOUND: u64 = 100_000;
+
+/// More than the bound is a sample; exactly the bound is a complete scan.
+fn is_sampled(scanned: u64) -> bool {
+    scanned > WRITE_SCAN_BOUND
+}
+
+/// The write check as one aggregate: counts, not a listing. `examples` comes back as JSON because
+/// the row decoder has no branch for `text[]`: as an array it decoded to null, and the "for example"
+/// in the refusal had never once appeared (found in the 0.1.14 live run).
+fn writable_sql() -> String {
+    format!(
+        "WITH m AS ( \
              SELECT oid FROM pg_roles WHERE pg_has_role(current_user, oid, 'MEMBER')), \
          s AS ( \
              SELECT c.oid, c.relkind, n.nspname, c.relname FROM pg_class c \
              JOIN pg_namespace n ON n.oid = c.relnamespace \
              WHERE c.relkind IN ('r','p','f','v','S') \
                AND n.nspname NOT IN ('pg_catalog','information_schema') \
-               AND n.nspname NOT LIKE 'pg\\_%' LIMIT 5000), \
+               AND n.nspname NOT LIKE 'pg\\_%' \
+               AND (c.relacl IS NOT NULL \
+                    OR c.relowner IN (SELECT oid FROM m) \
+                    OR EXISTS (SELECT 1 FROM pg_attribute a \
+                               WHERE a.attrelid = c.oid AND a.attacl IS NOT NULL)) \
+             LIMIT {limit}), \
          w AS ( \
              SELECT s.*, EXISTS (SELECT 1 FROM m WHERE \
                  CASE WHEN s.relkind = 'S' THEN has_sequence_privilege(m.oid, s.oid, 'UPDATE') \
@@ -153,8 +213,52 @@ pub(crate) fn evaluate(db: Option<&str>) -> Result<RoleFacts, String> {
              FROM s) \
          SELECT count(*) AS scanned, \
                 count(*) FILTER (WHERE can_write) AS writable, \
-                (array_agg(nspname || '.' || relname) FILTER (WHERE can_write))[1:3] AS examples \
-         FROM w";
+                to_json((array_agg(nspname || '.' || relname) FILTER (WHERE can_write))[1:3]) \
+                    AS examples, \
+                to_json(array_agg(json_build_array(oid::bigint, nspname || '.' || relname)) \
+                    FILTER (WHERE can_write)) AS writable_set \
+         FROM w",
+        limit = WRITE_SCAN_BOUND + 1
+    )
+}
+
+pub(crate) fn evaluate(db: Option<&str>) -> Result<RoleFacts, String> {
+    evaluate_with(&mut |sql| query_catalog(sql, &[], db))
+}
+
+/// [`evaluate`] through any way of running a catalog query: the shared pool, or the re-check's own
+/// connection.
+fn evaluate_with(run: &mut dyn FnMut(&str) -> Result<Value, String>) -> Result<RoleFacts, String> {
+    // `pg_roles`, deliberately, not `pg_authid`: `pg_authid` needs superuser, so basing the check on
+    // it would return "cannot tell" for exactly the least-privileged roles we most want to confirm.
+    const ROLE: &str = "SELECT current_user AS usr, rolsuper, rolbypassrls, rolcreatedb, \
+         rolcreaterole, rolreplication FROM pg_roles WHERE rolname = current_user";
+    // MEMBER, not USAGE. A role with NOINHERIT does not *hold* its groups' privileges until it runs
+    // SET ROLE — but it can run SET ROLE, so a USAGE test reports "safe" about a role that is one
+    // statement away from being unsafe. Asking about membership is asking the question that matters.
+    //
+    // Roles absent from older versions simply do not come back, so one query covers 13 through 17.
+    // Jedno zrodlo tresci — patrz `MEMBERSHIPS_SQL` wyzej.
+    const MEMBERSHIPS: &str = MEMBERSHIPS_SQL;
+    // Bounded: a schema with millions of relations must not turn a start-up check into an outage.
+    // When the bound is passed we say so rather than reporting a partial count as the whole.
+    //
+    // Only relations the role could hold a write privilege on are examined: one owned by a role it
+    // may become, or one with explicit grants on it or on its columns. A relation with no grants at
+    // all (`relacl IS NULL`) carries PostgreSQL's defaults, under which only its owner may write, so
+    // leaving it out loses nothing. Before 0.1.14 every relation counted against a bound of 5000,
+    // and a clean role on a schema of exactly 5000 tables was refused a network listener (B5).
+    //
+    // "Can write" is asked of EVERY role the connected one may become, not of `current_user` alone:
+    // a NOINHERIT role (the one `--setup-sql` generates) does not hold its groups' privileges until
+    // `SET ROLE`, and may run it, which is why the membership test above is MEMBER and not USAGE. The
+    // table test had the same blind spot and was left on `current_user`. It also looks at column
+    // privileges (`GRANT UPDATE (status)`), views (writable when simple), and sequences
+    // (`nextval`/`setval` change state), none of which `has_table_privilege` on a table sees.
+    //
+    // Not asked here: CREATE on a schema. On PostgreSQL 14 and older PUBLIC holds it on `public` by
+    // default, so a gate on it would call every stock install excessive; `--setup-sql` checks it.
+    let writable_sql = writable_sql();
 
     let rows = |v: Value| -> Vec<Value> {
         v.get("rows")
@@ -163,7 +267,7 @@ pub(crate) fn evaluate(db: Option<&str>) -> Result<RoleFacts, String> {
             .unwrap_or_default()
     };
 
-    let role = rows(query_catalog(ROLE, &[], db)?);
+    let role = rows(run(ROLE)?);
     let r = role
         .first()
         .ok_or_else(|| "the database did not describe the connected role".to_string())?;
@@ -181,15 +285,17 @@ pub(crate) fn evaluate(db: Option<&str>) -> Result<RoleFacts, String> {
         ..Default::default()
     };
 
-    facts.dangerous_roles = rows(query_catalog(MEMBERSHIPS, &[], db)?)
+    facts.dangerous_roles = rows(run(MEMBERSHIPS)?)
         .iter()
         .filter_map(|r| r.get("rolname").and_then(|v| v.as_str()).map(String::from))
         .collect();
 
-    if let Some(w) = rows(query_catalog(WRITABLE, &[], db)?).first() {
-        facts.scanned = as_u64(w, "scanned");
+    if let Some(w) = rows(run(&writable_sql)?).first() {
+        facts.sampled = is_sampled(as_u64(w, "scanned"));
+        // The query reads one past the bound to tell "exactly the bound" from "more"; the extra
+        // relation is not reported as examined.
+        facts.scanned = as_u64(w, "scanned").min(WRITE_SCAN_BOUND);
         facts.writable = as_u64(w, "writable");
-        facts.sampled = facts.scanned >= 5000;
         facts.writable_examples = w
             .get("examples")
             .and_then(|v| v.as_array())
@@ -199,6 +305,29 @@ pub(crate) fn evaluate(db: Option<&str>) -> Result<RoleFacts, String> {
                     .collect()
             })
             .unwrap_or_default();
+        facts.writable_set = w
+            .get("writable_set")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|p| Some((p.get(0)?.as_u64()?, p.get(1)?.as_str()?.to_string())))
+                    .collect()
+            })
+            .unwrap_or_default();
+    }
+    // `query_catalog` hands a SELECT back through to_jsonb, so the array arrives as JSON.
+    if let Some(n) = rows(run(NOTES_SQL)?).first() {
+        facts.sequence_usage = as_u64(n, "seq_usage");
+        facts.create_schemas = n
+            .get("create_schemas")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default();
+        facts.create_in_database = as_bool(n, "create_in_db");
     }
     Ok(facts)
 }
@@ -312,7 +441,8 @@ pub(crate) fn enforce_start_policy(transport: &str, addr: &str) {
             }
             if facts.sampled {
                 eprintln!(
-                    "  (the write check examined the first 5000 relations; there may be more)"
+                    "  (the write check examined the first {} relations with grants; there are more)",
+                    WRITE_SCAN_BOUND
                 );
             }
             eprintln!();
@@ -362,9 +492,378 @@ pub(crate) fn enforce_start_policy(transport: &str, addr: &str) {
     }
 }
 
+// --- Periodic re-check ---
+//
+// The start-up gate answers "what can this role do" once. A `GRANT INSERT` an hour later went
+// unnoticed until the next restart (B4, 2026-12-09): the validator still refused every write, so no
+// data changed, but the guarantee the gate exists for — a role no bug of ours can turn into a
+// writer — was gone without a word. The re-check asks the same question every
+// `MCP_POSTURE_RECHECK_SECS` (default 60, `0` = off).
+//
+// The baseline is what the role could do when serving began: the start-up gate's facts on a
+// network listener, otherwise the first check, which a data request waits for. Any finding that
+// was not in the baseline — a new write privilege, SUPERUSER, CREATEROLE, BYPASSRLS, a new
+// membership — refuses data requests and fails `/ready` until it is gone again. A role that was
+// already more than a reader at start-up (allowed over stdio and loopback) is therefore still
+// watched: it may not become MORE than it was.
+//
+// It fails closed. The first version skipped a check that failed, so a role that could no longer
+// read `pg_roles`, or a pool too busy to lend a connection, was simply never re-checked (0.1.14
+// review). The check now runs on its own connection, and after three failures in a row — or no
+// successful check for two intervals plus the request budget, which is what a database that hangs
+// looks like — data requests are refused until a check succeeds. `MCP_ALLOW_EXCESSIVE_ROLE` keeps
+// all of this report-only.
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering as AO};
+
+/// 0: serve. 1: the role gained a finding. 2: the re-check cannot confirm the role.
+static BLOCK: AtomicU8 = AtomicU8::new(0);
+const BLOCK_GAINED: u8 = 1;
+const BLOCK_UNVERIFIED: u8 = 2;
+/// The re-check is running at all.
+static RECHECK_ON: AtomicBool = AtomicBool::new(false);
+/// Every watched database has a baseline.
+static BASELINE_READY: AtomicBool = AtomicBool::new(false);
+/// `MCP_ALLOW_EXCESSIVE_ROLE`: report, never refuse.
+static REPORT_ONLY: AtomicBool = AtomicBool::new(false);
+/// Milliseconds since start of the last successful check; and how stale it may get.
+static LAST_OK_MS: AtomicU64 = AtomicU64::new(0);
+static STALE_AFTER_MS: AtomicU64 = AtomicU64::new(0);
+static FAILS: AtomicU64 = AtomicU64::new(0);
+/// Consecutive failed checks after which data requests are refused.
+const MAX_FAILS: u64 = 3;
+
+static T0: Lazy<std::time::Instant> = Lazy::new(std::time::Instant::now);
+fn now_ms() -> u64 {
+    T0.elapsed().as_millis() as u64
+}
+
+/// What a data request is told when the role gained something since start-up.
+pub(crate) const DRIFT_REFUSAL: &str = "the database role has gained privileges since this server \
+     started (a GRANT or ALTER ROLE after start-up, found by the periodic re-check), so queries are \
+     refused until they are revoked. The server log names what changed; revoke it, or recreate the \
+     role with --print-setup-sql.";
+
+/// What a data request is told when the re-check cannot confirm the role.
+pub(crate) const UNVERIFIED_REFUSAL: &str =
+    "the periodic re-check of what the database role may do \
+     keeps failing (or has not finished in time), so queries are refused until it succeeds — a \
+     check that cannot run is not evidence that nothing changed. The server log has the error.";
+
+/// Why the re-check refuses data requests right now, if it does.
+pub(crate) fn recheck_block() -> Option<&'static str> {
+    if !RECHECK_ON.load(AO::SeqCst) || REPORT_ONLY.load(AO::SeqCst) {
+        return None;
+    }
+    match BLOCK.load(AO::SeqCst) {
+        BLOCK_GAINED => return Some(DRIFT_REFUSAL),
+        BLOCK_UNVERIFIED => return Some(UNVERIFIED_REFUSAL),
+        _ => {}
+    }
+    // A check that hangs never reports a failure; its absence of success is the signal.
+    let stale = STALE_AFTER_MS.load(AO::SeqCst);
+    if BASELINE_READY.load(AO::SeqCst)
+        && stale > 0
+        && now_ms().saturating_sub(LAST_OK_MS.load(AO::SeqCst)) > stale
+    {
+        return Some(UNVERIFIED_REFUSAL);
+    }
+    None
+}
+
+/// Whether the re-check is refusing data requests (for `/ready`).
+pub(crate) fn drifted() -> bool {
+    recheck_block().is_some()
+}
+
+/// `MCP_POSTURE_RECHECK_SECS`: seconds between re-checks, `None` when switched off with `0`.
+pub(crate) fn recheck_interval() -> Option<std::time::Duration> {
+    recheck_interval_from(std::env::var("MCP_POSTURE_RECHECK_SECS").ok().as_deref())
+}
+
+fn recheck_interval_from(v: Option<&str>) -> Option<std::time::Duration> {
+    const DEFAULT_SECS: u64 = 60;
+    let secs = match v {
+        // A value start-up did not accept never gets this far (see `preflight_config`).
+        Some(v) => v.trim().parse::<u64>().unwrap_or(DEFAULT_SECS),
+        None => DEFAULT_SECS,
+    };
+    (secs > 0).then(|| std::time::Duration::from_secs(secs))
+}
+
+/// One database under watch.
+struct Watched {
+    db: Option<String>,
+    /// Findings when serving began.
+    baseline: Option<BTreeMap<String, String>>,
+    /// Findings since then that were not in the baseline.
+    gained: Vec<String>,
+    /// The re-check's own connection; reopened after it breaks.
+    client: Option<postgres::Client>,
+}
+
+static STATE: Lazy<std::sync::Mutex<Vec<Watched>>> = Lazy::new(|| {
+    let names = crate::configured_databases();
+    let dbs: Vec<Option<String>> = if names.len() <= 1 {
+        vec![None]
+    } else {
+        names.into_iter().map(Some).collect()
+    };
+    std::sync::Mutex::new(
+        dbs.into_iter()
+            .map(|db| Watched {
+                db,
+                baseline: None,
+                gained: Vec::new(),
+                client: None,
+            })
+            .collect(),
+    )
+});
+
+/// Starts the re-check thread, unless it is switched off.
+pub(crate) fn spawn_recheck() {
+    let Some(every) = recheck_interval() else {
+        return;
+    };
+    REPORT_ONLY.store(hatch("MCP_ALLOW_EXCESSIVE_ROLE"), AO::SeqCst);
+    let stale = every * 2 + crate::pipeline::request_budget();
+    STALE_AFTER_MS.store(stale.as_millis() as u64, AO::SeqCst);
+    LAST_OK_MS.store(now_ms(), AO::SeqCst);
+    RECHECK_ON.store(true, AO::SeqCst);
+    let _ = std::thread::Builder::new()
+        .name("posture-recheck".into())
+        .spawn(move || loop {
+            let ok = check_now().is_ok();
+            // After a failure, try again soon: three failures in a row is the refusal threshold,
+            // and it should not take three whole intervals to reach it.
+            std::thread::sleep(if ok {
+                every
+            } else {
+                every.min(std::time::Duration::from_secs(5))
+            });
+        });
+}
+
+/// For a data request: a request may not be served before the baseline it will be compared with
+/// exists, or a GRANT made before the first check would become the baseline. Returns a refusal
+/// when the baseline cannot be established for a reason other than the database being unreachable
+/// (then the request fails on its own, with the real error).
+pub(crate) fn ensure_baseline() -> Option<&'static str> {
+    if !RECHECK_ON.load(AO::SeqCst) || BASELINE_READY.load(AO::SeqCst) {
+        return None;
+    }
+    // While the database is unreachable every request would pay for a connection attempt here and
+    // then again for its own; one attempt per few seconds is enough to notice it is back.
+    static UNREACHABLE_AT_MS: AtomicU64 = AtomicU64::new(0);
+    let last = UNREACHABLE_AT_MS.load(AO::SeqCst);
+    if last != 0 && now_ms().saturating_sub(last) < 5_000 {
+        return None;
+    }
+    match check_now() {
+        _ if BASELINE_READY.load(AO::SeqCst) => None,
+        Err(e) if e.starts_with(crate::UNREACHABLE_PREFIX) => {
+            UNREACHABLE_AT_MS.store(now_ms().max(1), AO::SeqCst);
+            None
+        }
+        _ if REPORT_ONLY.load(AO::SeqCst) => None,
+        _ => Some(UNVERIFIED_REFUSAL),
+    }
+}
+
+/// One check of every watched database, and the bookkeeping that follows it.
+fn check_now() -> Result<(), String> {
+    let mut state = STATE.lock().unwrap_or_else(|p| p.into_inner());
+    let mut first_err: Option<String> = None;
+    for w in state.iter_mut() {
+        match check_one(w) {
+            Ok(()) => {}
+            Err(e) => {
+                first_err.get_or_insert(e);
+            }
+        }
+    }
+    let ready = state.iter().all(|w| w.baseline.is_some());
+    BASELINE_READY.store(ready, AO::SeqCst);
+    let gained: Vec<String> = state.iter().flat_map(|w| w.gained.clone()).collect();
+    drop(state);
+    match first_err {
+        None => {
+            if FAILS.swap(0, AO::SeqCst) >= MAX_FAILS {
+                eprintln!("Posture re-check: succeeded again.");
+                crate::audit_extra("server", "posture_verified", None, serde_json::Map::new());
+            }
+            LAST_OK_MS.store(now_ms(), AO::SeqCst);
+            set_block(if gained.is_empty() { 0 } else { BLOCK_GAINED }, &gained);
+            Ok(())
+        }
+        Some(e) => {
+            crate::METRICS
+                .posture_check_failed
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // A database never reached since start-up has nothing to protect yet — every query
+            // fails on its own — and a host inspecting the server with no database configured
+            // must still get its answers. Once a baseline exists, every failure counts.
+            if e.starts_with(crate::UNREACHABLE_PREFIX) && !ready {
+                return Err(e);
+            }
+            let n = FAILS.fetch_add(1, AO::SeqCst) + 1;
+            if n == 1 || n == MAX_FAILS {
+                eprintln!("Posture re-check failed ({} in a row): {}", n, e);
+            }
+            if n == MAX_FAILS {
+                let mut extra = serde_json::Map::new();
+                extra.insert(
+                    "error".into(),
+                    json!(e.chars().take(200).collect::<String>()),
+                );
+                crate::audit_extra("server", "posture_unverified", None, extra);
+            }
+            if n >= MAX_FAILS && BLOCK.load(AO::SeqCst) != BLOCK_GAINED {
+                set_block(BLOCK_UNVERIFIED, &[]);
+            }
+            Err(e)
+        }
+    }
+}
+
+fn check_one(w: &mut Watched) -> Result<(), String> {
+    if w.client.is_none() {
+        w.client = Some(crate::connect_dedicated(w.db.as_deref())?);
+    }
+    let client = w.client.as_mut().expect("just connected");
+    let res = crate::reset_session(client)
+        .and_then(|_| evaluate_with(&mut |sql| crate::query_catalog_on(client, sql, &[])));
+    let facts = match res {
+        Ok(f) => f,
+        Err(e) => {
+            let lost = client.is_closed();
+            if lost {
+                w.client = None;
+                return Err(format!("{}: {}", crate::UNREACHABLE_PREFIX, e));
+            }
+            return Err(e);
+        }
+    };
+    let now = facts.findings();
+    if w.baseline.is_none() {
+        // On a network listener the gate already looked: that is the state serving began in.
+        let gate = FACTS.read().ok().and_then(|f| f.clone());
+        let base = match (&w.db, gate) {
+            (None, Some(g)) => g.findings(),
+            _ => now.clone(),
+        };
+        if !base.is_empty() {
+            let then = if REPORT_ONLY.load(AO::SeqCst) {
+                "Anything beyond it is reported, not refused (MCP_ALLOW_EXCESSIVE_ROLE is set)."
+            } else {
+                "Anything beyond it is refused."
+            };
+            eprintln!(
+                "Posture re-check: baseline for the role {} already includes: {}. {}",
+                facts.user,
+                summarise(&base.values().cloned().collect::<Vec<_>>()),
+                then
+            );
+        }
+        w.baseline = Some(base);
+    }
+    let base = w.baseline.as_ref().expect("set above");
+    w.gained = new_findings(base, &now)
+        .into_iter()
+        .map(|g| format!("the role {} {}", facts.user, g))
+        .collect();
+    Ok(())
+}
+
+/// Findings in `now` that are not in `base`, described; many new writable relations become one line.
+fn new_findings(base: &BTreeMap<String, String>, now: &BTreeMap<String, String>) -> Vec<String> {
+    let fresh: Vec<String> = now
+        .iter()
+        .filter(|(k, _)| !base.contains_key(*k))
+        .map(|(_, v)| v.clone())
+        .collect();
+    let (writes, other): (Vec<String>, Vec<String>) = fresh
+        .into_iter()
+        .partition(|v| v.starts_with(WRITE_FINDING));
+    let mut out = other;
+    if !writes.is_empty() {
+        let names: Vec<&str> = writes
+            .iter()
+            .take(3)
+            .map(|w| w.trim_start_matches(WRITE_FINDING))
+            .collect();
+        out.push(format!(
+            "can now write to {} more relation(s), e.g. {}",
+            writes.len(),
+            names.join(", ")
+        ));
+    }
+    out
+}
+
+fn summarise(v: &[String]) -> String {
+    let (writes, other): (Vec<&String>, Vec<&String>) =
+        v.iter().partition(|x| x.starts_with(WRITE_FINDING));
+    let mut parts: Vec<String> = other.into_iter().cloned().collect();
+    if !writes.is_empty() {
+        parts.push(format!("write access to {} relation(s)", writes.len()));
+    }
+    parts.join("; ")
+}
+
+/// Records a transition, once: on stderr and in the audit chain.
+fn set_block(to: u8, gained: &[String]) {
+    let was = BLOCK.swap(to, AO::SeqCst);
+    if was == to {
+        return;
+    }
+    let report_only = REPORT_ONLY.load(AO::SeqCst);
+    match to {
+        BLOCK_GAINED => {
+            eprintln!(
+                "POSTURE CHANGED — {}. {}",
+                gained.join("; "),
+                if report_only {
+                    "MCP_ALLOW_EXCESSIVE_ROLE=i-accept-the-risk is set, so serving continues."
+                } else {
+                    "Data requests are refused and /ready answers 503 until it is revoked."
+                }
+            );
+            let mut extra = serde_json::Map::new();
+            extra.insert("gained".into(), json!(gained));
+            crate::audit_extra("server", "posture_changed", None, extra);
+        }
+        BLOCK_UNVERIFIED => {
+            eprintln!(
+                "POSTURE UNVERIFIED — the re-check failed {} times in a row. {}",
+                MAX_FAILS,
+                if report_only {
+                    "MCP_ALLOW_EXCESSIVE_ROLE=i-accept-the-risk is set, so serving continues."
+                } else {
+                    "Data requests are refused and /ready answers 503 until a check succeeds."
+                }
+            );
+        }
+        _ if was == BLOCK_GAINED => {
+            eprintln!(
+                "Posture re-check: the role is back to its start-up privileges; serving resumes."
+            );
+            crate::audit_extra("server", "posture_restored", None, serde_json::Map::new());
+        }
+        _ => {}
+    }
+}
+
+/// Prefix of the finding for one writable relation; the rest is its name.
+const WRITE_FINDING: &str = "can write to ";
+
 /// `Err` while the start-up check has not completed on an exposed listener.
 pub(crate) fn serving_blocked() -> Option<&'static str> {
-    if *PENDING.read().unwrap() {
+    if let Some(m) = recheck_block() {
+        Some(m)
+    } else if *PENDING.read().unwrap() {
         Some("the server has not yet been able to check what the database role is allowed to do, and does not serve queries until it has")
     } else if crate::startup::redaction_unverified() {
         Some("MCP_REDACT_REQUIRE_REVOKE=1 and the database has not yet been checked for redacted columns the role can still read, so no queries are served until it has")
@@ -378,10 +877,20 @@ pub(crate) fn serving_blocked() -> Option<&'static str> {
 /// checks run (an stdio client always does) still gets through `initialize`. The list is of what
 /// may pass, so a method added later waits by default.
 pub(crate) fn serving_blocked_for(method: Option<&str>) -> Option<&'static str> {
+    if method_reaches_data(method) {
+        serving_blocked()
+    } else {
+        None
+    }
+}
+
+/// Whether a method can return anything read from the database. The handshake and the calls that
+/// describe the server cannot; everything else, including methods added later, is assumed to.
+pub(crate) fn method_reaches_data(method: Option<&str>) -> bool {
     match method {
-        Some("initialize" | "ping" | "tools/list" | "prompts/list" | "server/discover") => None,
-        Some(m) if m.starts_with("notifications/") => None,
-        _ => serving_blocked(),
+        Some("initialize" | "ping" | "tools/list" | "prompts/list" | "server/discover") => false,
+        Some(m) if m.starts_with("notifications/") => false,
+        _ => true,
     }
 }
 
@@ -462,9 +971,15 @@ pub(crate) fn report(db: Option<&str>) -> Value {
                 findings.push(Finding {
                     id: "role.sampled",
                     severity: Severity::Note,
-                    fact: "the write check stopped at 5000 relations; there may be more".into(),
+                    fact: format!(
+                        "the write check stopped after {} relations with grants; there are more",
+                        WRITE_SCAN_BOUND
+                    ),
                     fix: None,
                 });
+            }
+            for n in state_change_notes(f) {
+                findings.push(n);
             }
         }
         None => findings.push(Finding {
@@ -528,6 +1043,16 @@ pub(crate) fn report(db: Option<&str>) -> Value {
                    recompute it and the result still verifies"
                 .into(),
             fix: Some("set MCP_AUDIT_HMAC_KEY_FILE, with the key held off this host".into()),
+        });
+    }
+    if env_set("MCP_AUDIT_LOG") && crate::audit_log::audit_fail_open() {
+        findings.push(Finding {
+            id: "audit.fail_open",
+            severity: Severity::Note,
+            fact: "MCP_AUDIT_FAIL_OPEN=1: when the audit log cannot be written, results are still \
+                   returned and their records exist only on stderr"
+                .into(),
+            fix: Some("unset MCP_AUDIT_FAIL_OPEN to refuse requests instead".into()),
         });
     }
     if validate::redaction_configured() {
@@ -606,6 +1131,49 @@ pub(crate) fn report(db: Option<&str>) -> Value {
         "note": "The grade is the worst finding, not an average. A is: a role that cannot write, \
                  authentication where it is exposed, a keyed audit, and an encrypted connection."
     })
+}
+
+/// Privileges that change state without being a table write: the read-only transaction and the
+/// validator stop each of them, so they are notes, not reasons to refuse.
+fn state_change_notes(f: &RoleFacts) -> Vec<Finding> {
+    let mut out = Vec::new();
+    if f.sequence_usage > 0 {
+        out.push(Finding {
+            id: "role.sequence_usage",
+            severity: Severity::Note,
+            fact: format!(
+                "the role {} holds USAGE on {} sequence(s), which lets nextval() advance them",
+                f.user, f.sequence_usage
+            ),
+            fix: Some(
+                "REVOKE USAGE ON ALL SEQUENCES IN SCHEMA <schema> FROM <role>; GRANT SELECT on them \
+                 instead if reading currval is needed"
+                    .into(),
+            ),
+        });
+    }
+    if !f.create_schemas.is_empty() {
+        out.push(Finding {
+            id: "role.schema_create",
+            severity: Severity::Note,
+            fact: format!(
+                "the role {} may create objects in schema(s) {} (on PostgreSQL 14 and older PUBLIC \
+                 holds CREATE on public by default)",
+                f.user,
+                f.create_schemas.join(", ")
+            ),
+            fix: Some("REVOKE CREATE ON SCHEMA <schema> FROM PUBLIC, <role>".into()),
+        });
+    }
+    if f.create_in_database {
+        out.push(Finding {
+            id: "role.database_create",
+            severity: Severity::Note,
+            fact: format!("the role {} may create schemas in this database", f.user),
+            fix: Some("REVOKE CREATE ON DATABASE <db> FROM PUBLIC, <role>".into()),
+        });
+    }
+    out
 }
 
 /// The MCP tool. Wrapped as untrusted output like everything else: it carries table names that came
@@ -830,6 +1398,137 @@ mod tests {
             ..Default::default()
         };
         assert!(f.excessive().is_empty());
+    }
+
+    #[test]
+    fn the_recheck_runs_every_minute_unless_told_otherwise() {
+        use std::time::Duration;
+        assert_eq!(recheck_interval_from(None), Some(Duration::from_secs(60)));
+        assert_eq!(
+            recheck_interval_from(Some("5")),
+            Some(Duration::from_secs(5))
+        );
+        assert_eq!(
+            recheck_interval_from(Some(" 0 ")),
+            None,
+            "0 switches it off"
+        );
+    }
+
+    /// 0.1.14 review, item 8: privileges that change state without a table write are reported.
+    #[test]
+    fn sequence_usage_and_schema_create_are_notes_not_refusals() {
+        let f = facts(|r| {
+            r.sequence_usage = 2;
+            r.create_schemas = vec!["public".into()];
+        });
+        let ids: Vec<&str> = state_change_notes(&f).iter().map(|n| n.id).collect();
+        assert_eq!(ids, ["role.sequence_usage", "role.schema_create"]);
+        assert!(state_change_notes(&f)
+            .iter()
+            .all(|n| n.severity == Severity::Note));
+        assert!(f.excessive().is_empty(), "notes must not refuse a listener");
+        assert!(state_change_notes(&facts(|_| {})).is_empty());
+    }
+
+    fn facts(f: impl FnOnce(&mut RoleFacts)) -> RoleFacts {
+        let mut r = RoleFacts {
+            user: "ro".into(),
+            ..Default::default()
+        };
+        f(&mut r);
+        r
+    }
+
+    /// B4: `GRANT INSERT` after start-up went unnoticed until a restart. Any finding that was not
+    /// in the baseline is new; a REVOKE removes it again.
+    #[test]
+    fn a_reader_that_gains_a_write_privilege_has_a_new_finding() {
+        let base = facts(|_| {}).findings();
+        let granted = facts(|r| r.writable_set = vec![(16401, "public.staff".into())]).findings();
+        let new = new_findings(&base, &granted);
+        assert_eq!(new.len(), 1, "{new:?}");
+        assert!(new[0].contains("public.staff"), "{new:?}");
+        assert!(
+            new_findings(&base, &base).is_empty(),
+            "a REVOKE must clear it"
+        );
+    }
+
+    /// 0.1.14 review: a role already more than a reader at start-up (stdio, loopback) was never
+    /// refused again, even after `ALTER ROLE .. SUPERUSER`. It may not become MORE than it was.
+    #[test]
+    fn a_role_that_was_already_excessive_is_still_refused_when_it_gains_more() {
+        let base = facts(|r| r.dangerous_roles = vec!["pg_read_all_data".into()]).findings();
+        let same = facts(|r| r.dangerous_roles = vec!["pg_read_all_data".into()]).findings();
+        assert!(new_findings(&base, &same).is_empty());
+        for gained in [
+            facts(|r| {
+                r.dangerous_roles = vec!["pg_read_all_data".into()];
+                r.superuser = true;
+            }),
+            facts(|r| {
+                r.dangerous_roles = vec!["pg_read_all_data".into()];
+                r.create_role = true;
+            }),
+            facts(|r| {
+                r.dangerous_roles = vec!["pg_read_all_data".into(), "pg_write_all_data".into()];
+            }),
+        ] {
+            assert!(
+                !new_findings(&base, &gained.findings()).is_empty(),
+                "{gained:?}"
+            );
+        }
+    }
+
+    /// A superuser writes everything already; a table created later is not a new privilege.
+    #[test]
+    fn a_new_table_is_not_a_new_privilege_for_a_role_that_writes_everything() {
+        let base = facts(|r| {
+            r.superuser = true;
+            r.writable_set = vec![(1, "public.a".into())];
+        })
+        .findings();
+        let later = facts(|r| {
+            r.superuser = true;
+            r.writable_set = vec![(1, "public.a".into()), (2, "public.b".into())];
+        })
+        .findings();
+        assert!(new_findings(&base, &later).is_empty());
+    }
+
+    /// Exactly the bound is a complete scan; only more than it is a sample. B5: a clean role on a
+    /// schema of exactly 5000 tables was refused a network listener, because the old bound was 5000
+    /// and the test was `>=`.
+    #[test]
+    fn a_schema_of_exactly_the_bound_is_not_sampled() {
+        assert!(!is_sampled(WRITE_SCAN_BOUND));
+        assert!(is_sampled(WRITE_SCAN_BOUND + 1));
+        assert!(!is_sampled(5000));
+        let sql = writable_sql();
+        assert!(
+            sql.contains(&format!("LIMIT {}", WRITE_SCAN_BOUND + 1)),
+            "{sql}"
+        );
+        // Only relations with grants or a reachable owner are examined; the rest cannot be written.
+        assert!(sql.contains("relacl IS NOT NULL"), "{sql}");
+        assert!(sql.contains("attacl IS NOT NULL"), "{sql}");
+    }
+
+    /// The message an operator reads when the scan was cut: one sentence, no run of spaces left by
+    /// a line continuation (B5 found "this schema                  has more").
+    #[test]
+    fn the_sampled_message_reads_as_one_sentence() {
+        let f = RoleFacts {
+            user: "app".into(),
+            scanned: WRITE_SCAN_BOUND,
+            sampled: true,
+            ..Default::default()
+        };
+        let p = f.excessive();
+        assert_eq!(p.len(), 1);
+        assert!(!p[0].contains("  "), "stray whitespace: {p:?}");
     }
 }
 

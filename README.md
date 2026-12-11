@@ -218,13 +218,15 @@ docker run --rm -p 127.0.0.1:8080:8080 --memory=512m \
   ghcr.io/eszetael/postgres-mcp-hardened:latest
 ```
 
-`--memory` is not decoration. The server idles at 7.7 MB and a normal request costs single-digit
-megabytes, but a caller can write `SELECT repeat('x', 100000000)` and drive peak memory to 400 MB —
-not through the result, which stays bounded at 300 bytes, but through the cost guard's own
-`EXPLAIN`, which PostgreSQL fills with the constant it folded while planning. That is a named
-residual risk in [`THREAT_MODEL.md`](THREAT_MODEL.md), with the three repairs that were tried and
-what each one broke. Until it is closed, the memory limit is the thing that holds, so set one:
-`--memory` here, `MemoryMax=` under systemd.
+`--memory` is not decoration. A backend memory limit is required, not optional. The server idles at
+7.7 MB and a normal request costs single-digit megabytes, but PostgreSQL folds constant expressions
+while planning (`SELECT repeat('x', 100000000)`), and the cost guard's own `EXPLAIN` then holds
+the folded value. Since 0.1.14 the validator sizes every plan-time constant against a fail-closed
+model (8 MB per value, 32 MB per statement) and refuses a statement over it, or a call it has no
+bound for. That is defence in depth: reviews keep finding shapes a model lacks, and it cannot bound
+growth at run time from rows. The guarantee is the database's own limit, so set all three:
+`statement_timeout`, `work_mem`, and a memory limit on the backend (`--memory` here, a cgroup, or
+`MemoryMax=` under systemd). See the residual risk in [`THREAT_MODEL.md`](THREAT_MODEL.md).
 
 `MCP_ADDR` must bind `0.0.0.0` and not `127.0.0.1`, or the server listens on an interface that only
 exists inside the container and the published port answers nothing. The other easy one: `localhost`
@@ -357,7 +359,7 @@ Beyond unit tests, the repository carries two harnesses that run in CI on every 
 - `--fuzz` — a deterministic fuzzer that mutates a corpus of known writes with transformations
   that do not change SQL meaning (comments, case, dollar-quoting, invisible Unicode, parentheses)
   and asserts that none of them ever becomes an allowed statement.
-- `tests/acceptance.sh` — an end-to-end suite that starts its own PostgreSQL and checks 452
+- `tests/acceptance.sh` — an end-to-end suite that starts its own PostgreSQL and checks 465
   behaviours: every write-bypass reported against the deprecated server (including the
   `COMMIT`/`END` injection), truthful results, schema introspection, protocol conformance,
   configuration mistakes failing loudly, audit tamper detection, fair use under load, and
@@ -913,19 +915,20 @@ Reproduce it with `tests/soak.sh` rather than believing the paragraph.
 | `MCP_ADDR` | HTTP listen address (default `127.0.0.1:8080`) |
 | `MCP_MAX_COST` | reject queries whose `EXPLAIN` cost exceeds this (default 1,000,000) |
 | `JWT_PUBKEY_PEM`, `JWT_AUD`, `JWT_ISS` | enable OAuth 2.1 token validation (omit to disable auth); the key may be the PEM text or a path to a PEM file |
-| `MCP_AUDIT_LOG` | path to the append-only audit log (hash-chained); verify with `--verify-audit <file> [--expect-last <hash>]`. The server also writes `<log>.hwm` beside it — the last sequence number and hash, used at startup to notice a shortened log |
+| `MCP_AUDIT_LOG` | path to the append-only audit log (hash-chained); verify with `--verify-audit <file> [--expect-last <hash>]`. The server also writes `<log>.hwm` beside it — the last sequence number and hash, used at startup to notice a shortened log. Fail-closed since 0.1.14: when a record cannot be written (disk full, permissions, a removed volume) the request gets an error instead of its result, `/ready` answers 503 and `mcp_audit_log_writable` drops to 0, until a write succeeds again; a record is appended whole or not at all, so the chain still verifies afterwards |
+| `MCP_AUDIT_FAIL_OPEN` | `1` to keep answering when the audit log cannot be written (the behaviour before 0.1.14): records then exist only on stderr, and start-up prints a warning saying so. Default off |
 | `MCP_AUDIT_HMAC_KEY` / `MCP_AUDIT_HMAC_KEY_FILE` | key that turns the audit chain into HMAC-SHA256 — keep it off the host so the log cannot be rewritten (a trailing newline in the file is ignored) |
 | `MCP_AUDIT_HMAC_KEYS_OLD` | comma-separated previous keys, so a log that survived a key rotation still verifies. *verified* (acceptance: "a chain spanning a key rotation verifies with both keys") |
 | `MCP_REDACT_COLUMNS` | columns to keep out of results, e.g. `password, ssn, card_number` — masked at any depth and refused if referenced. Defence in depth, not a boundary: pair it with `REVOKE SELECT (col)` |
 | `MCP_BEARER_TOKEN` | shared token required on every request, for deployments without an identity provider. Ignored when OAuth is configured — accepting it as an alternative would give its holder full scope and leave the audit with no identity |
-| `MCP_STATEMENT_TIMEOUT` | query time limit (PostgreSQL interval, default `30s`) |
+| `MCP_STATEMENT_TIMEOUT` | query time limit (PostgreSQL interval, default `30s`). It is enforced by PostgreSQL, so since 0.1.14 the server also stops waiting after this value plus 10 s (5 s for a pooled connection, 5 s margin) and answers with an error: a database that is paused or unreachable without refusing the connection no longer hangs a stdio session or an HTTP request. With `0` the wait is bounded by `MCP_CONN_TIMEOUT_SECS` instead. The `timeout` audit record carries the caller, the statement fingerprint and a `request_id`; if the database finishes the work later, the worker records `completed_after_timeout` under the same id instead of `allowed`, and the result is not sent |
 | `MCP_SEARCH_PATH` | schemas to search when a table name is unqualified, e.g. `analytics, public` |
 | `MCP_PASSWORD_FILE` | read the database password from a file instead of putting it in the connection string |
 | `MCP_DATABASE_URLS` | several databases from one server: `prod=postgres://…;dev=postgres://…` (tools then take a `database` argument) |
 | `MCP_SERVER_LABEL` | name shown in the client UI, e.g. `production` → `postgres-mcp-hardened (production)` |
 | `MCP_SHOW_PARTITIONS` | `1` to list partition children as well (hidden by default) |
-| `MCP_ALLOW_FUNCTIONS` | comma-separated catalog functions to permit that we do not know to be read-only |
-| `MCP_TRUSTED_EXTENSIONS` | comma-separated extensions whose functions count as built-in under a surface allowlist (default `pgcrypto,citext,hstore,pg_trgm,uuid-ossp,ltree,cube,earthdistance`; empty = none) |
+| `MCP_ALLOW_FUNCTIONS` | comma-separated functions to permit that we do not know to be read-only. Since 0.1.14 it has a second role: a user-defined or extension function called with only constant arguments is refused unless it is listed here (for example `MCP_ALLOW_FUNCTIONS=public.my_fn,mylib_fn`), because the validator has no size bound for it. Extension functions on the built-in size list (PostGIS, pgvector, pgcrypto, pg_trgm, unaccent, uuid-ossp...) are sized only when called unqualified; a schema-qualified name other than `pg_catalog` is not treated as the built-in |
+| `MCP_TRUSTED_EXTENSIONS` | comma-separated extensions whose functions count as built-in under a surface allowlist (default `pgcrypto,citext,hstore,pg_trgm,uuid-ossp,ltree,cube,earthdistance`; empty = none). With an allowlist active, start-up prints a warning naming every installed extension (PostGIS, pgvector, TimescaleDB, ...) that is not in this list, with the value to set. Extensions that reach outside the database (`dblink`, `postgres_fdw`, `file_fdw`, `adminpack`, `lo`, untrusted languages such as `plpython3u`) are named separately as ones not to trust and are never in that value |
 | `MCP_SSLROOTCERT` | path to a PEM CA bundle for TLS to PostgreSQL (e.g. the AWS RDS bundle); system and Mozilla roots are trusted by default |
 | `MCP_MAX_INFLIGHT_PER_CLIENT` | max concurrent requests from one client (default 4; `0` disables) |
 | `MCP_RATE_RPM` | per-client request rate limit (default 120/min; `0` disables) |
@@ -946,7 +949,8 @@ Reproduce it with `tests/soak.sh` rather than believing the paragraph.
 | `MCP_ALLOW_TABLES` | relations a query may reach, e.g. `public.orders,analytics.*` |
 | `MCP_ALLOW_CATALOG` | `1` to keep `pg_catalog` reachable while an allowlist is active |
 | `MCP_ALLOW_PLAINTEXT_DB` | set to `i-accept-the-risk` to allow `sslmode=disable` to a database that is not on this machine |
-| `MCP_ALLOW_EXCESSIVE_ROLE` | set to `i-accept-the-risk` to serve a network listener with a role that can write |
+| `MCP_ALLOW_EXCESSIVE_ROLE` | set to `i-accept-the-risk` to serve a network listener with a role that can write; it also stops the periodic re-check from refusing queries when the role gains privileges later (the change is still logged and audited) |
+| `MCP_POSTURE_RECHECK_SECS` | seconds between re-checks of what the database role may do (default 60, every transport; `0` switches it off). The re-check runs on a connection of its own. The baseline is what the role could do when serving began (the start-up gate on a network listener, otherwise the first check, which data requests wait for). Any finding beyond it — a new write privilege, `SUPERUSER`, `CREATEROLE`, `BYPASSRLS`, a new role membership — refuses data requests and makes `/ready` answer 503 until it is revoked; a role already more than a reader at start-up (stdio, loopback) may not become more than it was. It fails closed: three failed checks in a row, or no successful check for two intervals plus the request budget, refuse data requests until a check succeeds (`mcp_posture_check_failed_total` counts failures). Transitions are logged once and audited (`posture_changed`, `posture_restored`, `posture_unverified`, `posture_verified`). Generated roles get `CONNECTION LIMIT 17`: the pool's 16 plus this connection |
 | `MCP_ALLOW_ANONYMOUS_NETWORK` | set to `i-accept-the-risk` to serve a network listener with no authentication |
 | `MCP_ALLOWED_ORIGINS` | browser origins permitted to call this server, e.g. `https://my-client.example`. Empty means no browser page may reach it: a page the user is merely visiting can make their browser POST to `localhost`, which is DNS rebinding's whole trick |
 | `MCP_ALLOWED_HOSTS` | extra `Host` values accepted when listening on loopback (localhost and 127.0.0.1 always are) |

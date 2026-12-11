@@ -87,14 +87,14 @@ server checks each one rather than assuming it.
 | Deny-listed function families | `validate.rs` | a function that takes SQL as text and is not in a denied family (this is why `*_to_xml*` is denied wholesale). `ts_stat`, `ts_rewrite`, `crosstab*`, `connectby` and `xpath_table` are listed by name since 0.1.11. For extensions this is a list of names and will not be complete |
 | `BEGIN TRANSACTION READ ONLY` + rollback | `db.rs` | functions that write outside transactional control (`pg_import_system_collations` and relatives — hence the family denial above) |
 | Column redaction | `validate.rs`, `db.rs` | **name-based filtering, defeated four ways in review, and again in 0.1.11 through a `*` in a set operation, a whole row used as a value and `ORDER BY` by position. Depth, not a boundary.** The boundary is the column privilege. |
-| Role privileges | PostgreSQL | a `SECURITY DEFINER` function, which runs as its owner — the one thing that defeats even this, and the reason the surface allowlist refuses functions it cannot see inside |
+| Role privileges | PostgreSQL | a `SECURITY DEFINER` function, which runs as its owner — the one thing that defeats even this, and the reason the surface allowlist refuses functions it cannot see inside. The start-up gate and the re-check count table and column writes only: USAGE on a sequence (`nextval`) and CREATE on a schema or the database are reported as notes in the posture report (0.1.14), while EXECUTE on a `SECURITY DEFINER` function that writes and ownership of a materialized view or a large object are not checked at all. The read-only transaction and the validator stop every one of them; the gate does not |
 | Surface allowlist | `surface.rs`, the query plan | anything the plan does not name: a function body is opaque to the planner, so calls outside `pg_catalog` are refused while an allowlist is active, and so are operators whose function lies outside it and code reached through a type or a view: a domain's `CHECK`, a cast function, a default operator class, a type's input and output (0.1.12). Functions of the extensions in `MCP_TRUSTED_EXTENSIONS` count as built-in. Row-level security policies are not checked: they are the table owner's control |
-| Start-up gate | `posture.rs` | an operator setting `i-accept-the-risk` — recorded in the audit |
-| Cost guard and timeouts | `tools.rs`, session settings | a query cheap to plan and expensive to run; `statement_timeout` is the backstop |
+| Start-up gate | `posture.rs` | an operator setting `i-accept-the-risk` — recorded in the audit. Since 0.1.14 the question is asked again every `MCP_POSTURE_RECHECK_SECS` (default 60 s), on a connection of its own: any privilege beyond what the role held when serving began (a write grant, `SUPERUSER`, `CREATEROLE`, a membership) stops data requests within one interval and `/ready` answers 503 until it is revoked; a check that keeps failing or stops finishing refuses too. Inside one interval only the validator stands between a caller and the new privilege; `MCP_ALLOW_EXCESSIVE_ROLE` makes the re-check report-only |
+| Cost guard and timeouts | `tools.rs`, session settings, `pipeline.rs` | a query cheap to plan and expensive to run; `statement_timeout` is the backstop. A database that stops answering without closing the connection (paused, frozen host) enforces no timeout at all, so since 0.1.14 both transports give up after the statement timeout plus 10 s and answer with an error; the abandoned worker keeps its pool slot until the database answers, so a hung database cannot collect unbounded threads |
 | Rate and concurrency limits | `ratelimit.rs`, `pipeline.rs` | many source addresses; per-IP limiting does not isolate an actor, and we say so in the code. With `MCP_TRUST_PROXY=1` the key is the last `X-Forwarded-For` entry across all lines, so it is only as honest as the proxy that appends it |
 | Connection bounds | `conn_limit.rs` | many addresses. One address holds at most `MCP_MAX_CONNECTIONS_PER_IP` connections and its idle ones make room for its new ones; enough addresses can still fill `MCP_MAX_CONNECTIONS`. Put a reverse proxy with its own limits in front of a public listener |
 | Provenance wrapper | `tools.rs` | a client that renders `structuredContent` straight into a prompt — off by default, documented |
-| Hash-chained audit | `audit_log.rs` | truncating the tail, unless an anchor is kept elsewhere. Without `MCP_AUDIT_HMAC_KEY` anyone who can write the file recomputes the chain. With it, an unsigned entry after a signed one, a log that does not start at entry 1 (by the verifier), a sidecar with no valid MAC and a missing sidecar are all reported (0.1.12); a host that holds the key defeats it |
+| Hash-chained audit | `audit_log.rs` | truncating the tail, unless an anchor is kept elsewhere. Without `MCP_AUDIT_HMAC_KEY` anyone who can write the file recomputes the chain. With it, an unsigned entry after a signed one, a log that does not start at entry 1 (by the verifier), a sidecar with no valid MAC and a missing sidecar are all reported (0.1.12); a host that holds the key defeats it. Since 0.1.14 the log is fail-closed: a request whose record cannot be written is refused and `/ready` answers 503 until a write succeeds, and a line cut short by a full disk is removed again so the chain stays valid. `MCP_AUDIT_FAIL_OPEN=1` turns that off — then a full disk means results without durable records, which is what 0.1.13 and earlier did |
 | Request/header agreement | `protocol.rs` | nothing, for a gateway that authorises on `Mcp-Method`/`Mcp-Name` — but only from `2026-07-28`, where those headers exist. Earlier revisions have no such headers, so a gateway on those transports must read the body |
 | Scope enforcement | `authz.rs` | a token issued with more scope than its holder needs — we check the scope, not the wisdom of whoever minted it. It now covers `resources/*` as well as `tools/call`: schema reads are data |
 | Origin refusal | `http.rs` | a non-browser client, which never sends `Origin` — this defends against a page in someone's browser reaching a loopback server, not against a program |
@@ -181,19 +181,31 @@ server checks each one rather than assuming it.
   rather than by function name, is planned for 0.1.14; until then the memory limit below is what
   bounds it.
 
-  Three repairs were tried and each cost more than it saved, which is why this is written down
-  instead of quietly patched:
+  **Status in 0.1.14: a fail-closed model, as defence in depth; the database limit is the
+  guarantee.** The validator sizes plan-time constants against a model and refuses, before anything
+  is planned, a statement whose constants it estimates past the result cap (8 MB a value, 32 MB a
+  statement) or that calls a function it has no bound for over constants only (refused by name;
+  `MCP_ALLOW_FUNCTIONS` accepts it). The model sizes every expression node, a list of built-ins
+  with upper bounds on their results (`format` widths, `regexp_replace`, `regexp_match` groups,
+  quoting of nested arrays and rows, numbers with exponents in literals and in text cast to a
+  numeric type, `char(n)`, `bit(n)`, `bytea`), and calls in `FROM`. A column reference to a derived
+  table, a CTE, a `VALUES` list or a `LATERAL` subquery, which PostgreSQL pulls up and folds, is
+  sized through its definition where the validator can bind the name: an unqualified name that a
+  stored table in the same `FROM` might also supply takes the constant definition found further
+  out. A column of a set-returning function, and the recursive term of a recursive CTE, are run
+  time. The N2 queries of the 0.1.13 review and the reproducers of both 0.1.14 review rounds are
+  refused before they reach PostgreSQL 17.
 
-  | attempt | what breaks |
-  |---|---|
-  | drop `VERBOSE` | `Schema` is VERBOSE-only, and the surface allowlist needs it to tell `public.t` from `other.t` |
-  | plan `SELECT 1 FROM (sql) _x` so unused columns prune | the plan does fall to 1 KB — and the planner prunes the *work* too: `SELECT count(*) FROM bigt` reports cost 0.02 instead of 4167 and lists **no relation at all**, blinding both the cost guard and the surface check |
-  | predict the size from the cheap plan first | `Plan Width` is 32 for `repeat('x', 10)` and 32 for `repeat('x', 1000000000)` — the planner's default guess for text, not the folded size |
-
-  **What bounds it today is the memory limit on the process**, and if you run this where an untrusted
-  caller can reach it, set one: `--memory` on the container, `MemoryMax=` under systemd. The server
-  is refused a listener without authentication anyway, so the caller is someone you gave a token to
-  — but a token is not a promise of good arithmetic.
+  It is a model, and each review round so far has found shapes it did not have; a bound in it can
+  be wrong, and it does not bound growth at **run time** from values that come from rows
+  (`repeat(col, n)`, `string_agg` over many rows, a recursive CTE that doubles a string). Nothing on
+  this side of the connection can: dropping `VERBOSE`, planning a pruned wrapper, or reading the
+  width from a cheap plan were each tried and either blinded the cost guard and the surface check
+  or measured nothing (`Plan Width` is 32 for any text). **What bounds memory is the database, and
+  it remains required:** `statement_timeout`, `work_mem`, and a memory limit on the backend
+  (`--memory` on the container, a cgroup, `MemoryMax=` under systemd). A listener without
+  authentication is refused anyway, so the caller is someone you gave a token to — but a token is
+  not a promise of good arithmetic.
 
 - **A parse failure is not a control, and we relied on one without knowing.** Upgrading `sqlparser`
   from 0.49 to 0.62 showed that several writes were being refused because the old library could not

@@ -1359,12 +1359,13 @@ case "$r" in ERROR:*) no "regexp_split_to_table was refused" "$r";; *) ok "and s
 # A function body is invisible to the planner: `SELECT f()` plans to a bare Result node while the
 # body reads whatever it likes. With SECURITY DEFINER it reads it as the owner, defeating the role
 # privileges this project calls the real boundary. Both demonstrated in review; both refused now.
+# Since 0.1.14 a call with constant arguments only meets the unknown-function rule first; either refusal passes.
 r=$(tool query '{"sql":"SELECT public.acc_hidden_ssn()"}' | body)
-case "$r" in *"cannot see inside"*) ok "a function the planner cannot see into is refused";; *) no "FUNCTION READ OUTSIDE THE SURFACE" "$r";; esac
+case "$r" in *"cannot see inside"*|*"constant arguments only"*) ok "a function the planner cannot see into is refused";; *) no "FUNCTION READ OUTSIDE THE SURFACE" "$r";; esac
 r=$(tool query '{"sql":"SELECT * FROM public.acc_definer_leak()"}' | body)
-case "$r" in *"cannot see inside"*) ok "a SECURITY DEFINER function is refused";; *) no "SECURITY DEFINER BYPASSED THE SURFACE" "$r";; esac
+case "$r" in *"cannot see inside"*|*"constant arguments only"*) ok "a SECURITY DEFINER function is refused";; *) no "SECURITY DEFINER BYPASSED THE SURFACE" "$r";; esac
 r=$(tool query '{"sql":"SELECT * FROM LATERAL public.acc_definer_leak() z"}' | body)
-case "$r" in *"cannot see inside"*) ok "a SECURITY DEFINER function behind LATERAL is refused";; *) no "LATERAL BYPASSED THE SURFACE" "$r";; esac
+case "$r" in *"cannot see inside"*|*"constant arguments only"*) ok "a SECURITY DEFINER function behind LATERAL is refused";; *) no "LATERAL BYPASSED THE SURFACE" "$r";; esac
 # ts_stat runs its argument as a query, so a table off the list was readable as lexemes.
 r=$(tool query "{\"sql\":\"SELECT * FROM ts_stat('select to_tsvector(''simple'', person) from salaries')\"}" | body)
 case "$r" in *"runs SQL passed as text"*) ok "a function that runs SQL from a string is refused";; *) no "ts_stat READ A TABLE OUTSIDE THE SURFACE" "$r";; esac
@@ -1584,7 +1585,7 @@ CREATE TABLE public.acc_m2t (k public.acc_m2); INSERT INTO public.acc_m2t VALUES
 SQL
 for q in "SELECT 150::acc_dpeek" "SELECT '{150}'::acc_dpeek[]" "SELECT acc_dpeek(150)" "SELECT * FROM (VALUES (150::acc_dpeek)) v(x)" "SELECT 'x'::text::acc_mood" "SELECT * FROM acc_vpeek" "(TABLE acc_vpeek)" "SELECT 1 UNION ALL TABLE acc_vpeek" "SELECT k FROM acc_m2t ORDER BY k" "SELECT DISTINCT k FROM acc_m2t"; do
   r=$(tool query "{\"sql\":\"$q\"}" | body)
-  case "$r" in ERROR:*"without naming it"*) ok "surface: implicit code refused: $q";; *) no "implicit code ran under the surface: $q" "$r";; esac
+  case "$r" in ERROR:*"without naming it"*|ERROR:*"constant arguments only"*) ok "surface: implicit code refused: $q";; *) no "implicit code ran under the surface: $q" "$r";; esac
 done
 for q in "SELECT 5::acc_dpos" "SELECT 'ok'::acc_mood" "SELECT id FROM customers ORDER BY name"; do
   r=$(tool query "{\"sql\":\"$q\"}" | body)
@@ -1790,6 +1791,81 @@ r=$(curl -s -m 10 -H content-type:application/json "http://127.0.0.1:$APORT/mcp"
 kill -9 $APID 2>/dev/null; rm -f /tmp/acc_apify_$$.log
 case "$r" in *transport.anonymous*) no "Apify listener reported as anonymous" "$(echo "$r" | head -c 300)";; *posture*|*grade*|*role*) ok "on Apify the report does not call the platform-authenticated listener anonymous";; *) no "no posture answer" "$(echo "$r" | head -c 200)";; esac
 PORT=$((PORT+940))
+
+section "Failures at run time end in a refusal, not in silence (0.1.14)"
+# B4, 2026-12-09: with the audit log's disk full the server kept answering and the log ended in a
+# torn line; a GRANT after start-up went unnoticed; a paused database hung a stdio session.
+# The file-size limit stands in for a full disk: the server ignores SIGXFSZ (inherited, as a shell
+# sets it here), so writes past the limit fail with EFBIG the way they fail with ENOSPC. stderr goes
+# to a pipe, which the limit does not cover.
+FAUD=/tmp/acc_full_$$.log; rm -f "$FAUD" "$FAUD.hwm"
+FPORT=$((PORT+1))
+( trap '' XFSZ; ulimit -S -f 8; exec env DATABASE_URL="$RURL" MCP_ADDR=127.0.0.1:$FPORT MCP_RATE_RPM=0 \
+    MCP_AUDIT_LOG="$FAUD" MCP_POSTURE_RECHECK_SECS=0 "$BIN" ) > >(cat > /tmp/acc_full_$$.err) 2>&1 &
+FPID=$!; sleep 2
+fq(){ curl -s -m 20 -H content-type:application/json "http://127.0.0.1:$FPORT/mcp" -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"query","arguments":{"sql":"SELECT count(*) FROM customers"}}}'; }
+answered=0; refusal=""
+for _ in $(seq 1 200); do
+  r=$(fq); case "$r" in *'"count'*) answered=$((answered+1));; *) refusal="$r"; break;; esac
+done
+case "$refusal" in *"audit log (MCP_AUDIT_LOG) cannot be written"*) ok "a query whose audit record cannot be written is refused ($answered answered before the log filled)";; *) no "full audit log did not refuse" "$(printf '%s' "$refusal" | head -c 200)";; esac
+[ "$(curl -s -m 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:$FPORT/ready)" = 503 ] && ok "/ready answers 503 while the audit log cannot be written" || no "/ready stayed ready with a full audit log" ""
+n_ok=$(grep '"tool":"query"' "$FAUD" | grep -c '"decision":"allowed"')
+[ "$n_ok" = "$answered" ] && ok "every answered query has its record in the log ($n_ok)" || no "answers without records" "answered $answered, records $n_ok"
+v=$("$BIN" --verify-audit "$FAUD" 2>&1 | head -1)
+case "$v" in OK*) ok "the log left by a full disk has no torn line and verifies";; *) no "full disk broke the audit chain" "$v";; esac
+if command -v prlimit >/dev/null; then
+  # Only the soft limit was lowered, so an unprivileged runner may raise it back.
+  if ! prlimit --pid "$FPID" --fsize=unlimited 2>/dev/null; then
+    echo "  SKIP recovery: prlimit could not raise the file-size limit here"
+  else
+  r=$(fq); case "$r" in *'"count'*) ok "queries are answered again once a record can be written";; *) no "no recovery after the log became writable" "$(printf '%s' "$r" | head -c 200)";; esac
+  v=$("$BIN" --verify-audit "$FAUD" 2>&1 | head -1)
+  case "$v" in OK*) ok "and the chain still verifies after the recovery";; *) no "chain broken after recovery" "$v";; esac
+  fi
+else
+  skip "recovery after the log became writable" "prlimit not installed"; skip "chain after recovery" "prlimit not installed"
+fi
+{ kill "$FPID"; wait "$FPID"; } 2>/dev/null; rm -f "$FAUD" "$FAUD.hwm" /tmp/acc_full_$$.err
+
+# A GRANT after start-up: refused within the re-check interval, served again after the REVOKE.
+GPORT=$((PORT+2))
+env DATABASE_URL="$RURL" MCP_ADDR=127.0.0.1:$GPORT MCP_RATE_RPM=0 MCP_POSTURE_RECHECK_SECS=1 "$BIN" >/tmp/acc_drift_$$.log 2>&1 &
+GPID=$!; sleep 2
+gq(){ curl -s -m 20 -H content-type:application/json "http://127.0.0.1:$GPORT/mcp" -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"query","arguments":{"sql":"SELECT count(*) FROM customers"}}}'; }
+docker exec -i acc_pg psql -U postgres -qc "GRANT INSERT ON customers TO acc_reader" >/dev/null
+r=""; for _ in $(seq 1 20); do r=$(gq); case "$r" in *"has gained privileges since"*) break;; esac; sleep 0.5; done
+case "$r" in *"has gained privileges since"*) ok "a role that gains INSERT after start-up stops being served";; *) no "GRANT after start-up went unnoticed" "$(printf '%s' "$r" | head -c 200)";; esac
+[ "$(curl -s -m 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:$GPORT/ready)" = 503 ] && ok "and /ready answers 503 meanwhile" || no "/ready stayed ready with a writable role" ""
+grep -q "public.customers" /tmp/acc_drift_$$.log && ok "the log names the table it can now write to" || no "drift message names no table" "$(grep POSTURE /tmp/acc_drift_$$.log)"
+docker exec -i acc_pg psql -U postgres -qc "REVOKE INSERT ON customers FROM acc_reader" >/dev/null
+for _ in $(seq 1 20); do r=$(gq); case "$r" in *'"count'*) break;; esac; sleep 0.5; done
+case "$r" in *'"count'*) ok "served again once the grant is revoked";; *) no "still refused after REVOKE" "$(printf '%s' "$r" | head -c 200)";; esac
+{ kill "$GPID"; wait "$GPID"; } 2>/dev/null; rm -f /tmp/acc_drift_$$.log
+
+# stdio against a database that stops answering: an error within the budget, then service resumes.
+SPIPE=/tmp/acc_pause_$$; rm -f "$SPIPE"; mkfifo "$SPIPE"
+env DATABASE_URL="$RURL" MCP_STATEMENT_TIMEOUT=2s MCP_POSTURE_RECHECK_SECS=0 MCP_MAX_INFLIGHT_PER_CLIENT=1 "$BIN" --stdio < "$SPIPE" > /tmp/acc_pause_$$.out 2>/dev/null &
+SPID=$!; exec 7>"$SPIPE"
+echo '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"query","arguments":{"sql":"SELECT 1"}}}' >&7; sleep 2
+docker pause acc_pg >/dev/null; t0=$(date +%s)
+echo '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"query","arguments":{"sql":"SELECT 2"}}}' >&7
+for _ in $(seq 1 40); do grep -q '"id":2' /tmp/acc_pause_$$.out && break; sleep 0.5; done
+took=$(( $(date +%s) - t0 ))
+# The abandoned request still holds this client's only in-flight slot (MCP_MAX_INFLIGHT_PER_CLIENT=1
+# below); a request that does not touch the database must not need one.
+echo '{"jsonrpc":"2.0","id":4,"method":"tools/list"}' >&7
+for _ in $(seq 1 10); do grep -q '"id":4' /tmp/acc_pause_$$.out && break; sleep 0.5; done
+grep '"id":4' /tmp/acc_pause_$$.out | grep -q '"tools"' && ok "tools/list answers while a request is stuck on the paused database" || no "tools/list refused or stuck behind a paused database" "$(grep '"id":4' /tmp/acc_pause_$$.out | head -c 200)"
+docker unpause acc_pg >/dev/null; sleep 2  # the abandoned worker finishes and frees the slot
+case "$(grep '"id":2' /tmp/acc_pause_$$.out)" in
+  *"no answer from the database within"*) ok "stdio answers a paused database with an error within its budget (${took} s)";;
+  *) no "stdio hung on a paused database" "after ${took} s: $(tail -c 200 /tmp/acc_pause_$$.out)";; esac
+echo '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"query","arguments":{"sql":"SELECT 3 AS three"}}}' >&7
+for _ in $(seq 1 20); do grep -q '"id":3' /tmp/acc_pause_$$.out && break; sleep 0.5; done
+grep '"id":3' /tmp/acc_pause_$$.out | grep -q 'three' && ok "and the same session answers again once the database does" || no "stdio session did not recover" "$(tail -c 200 /tmp/acc_pause_$$.out)"
+exec 7>&-; sleep 0.5; { kill "$SPID"; wait "$SPID"; } 2>/dev/null; rm -f "$SPIPE" /tmp/acc_pause_$$.out
+PORT=$((PORT+10))
 
 section "Deployment shapes"
 start MCP_DATABASE_URLS="a=$URL;b=$URL"

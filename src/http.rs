@@ -15,6 +15,7 @@ pub(crate) struct Metrics {
     pub(crate) denied_rate: AtomicU64,
     pub(crate) denied_origin: AtomicU64,
     pub(crate) audit_write_failed: AtomicU64,
+    pub(crate) posture_check_failed: AtomicU64,
     pub(crate) errors: AtomicU64,
 }
 
@@ -69,6 +70,16 @@ pub(crate) fn render_metrics() -> String {
         METRICS.audit_write_failed.load(Ordering::Relaxed)
     );
     push_metric!("mcp_errors_total", METRICS.errors.load(Ordering::Relaxed));
+    push_metric!(
+        "mcp_posture_check_failed_total",
+        METRICS.posture_check_failed.load(Ordering::Relaxed)
+    );
+    // A gauge, not a counter: alert on it being 0 rather than on a rate.
+    buf.push_str(
+        "# HELP mcp_audit_log_writable 1 when the last audit write succeeded (or no log is configured)\n\
+         # TYPE mcp_audit_log_writable gauge\nmcp_audit_log_writable ",
+    );
+    buf.push_str(if audit_healthy() { "1\n" } else { "0\n" });
 
     buf
 }
@@ -252,9 +263,29 @@ pub(crate) async fn health_handler() -> impl axum::response::IntoResponse {
 }
 
 pub(crate) async fn ready_handler() -> impl axum::response::IntoResponse {
+    if crate::posture::drifted() {
+        return (
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "posture re-check refuses: the role gained privileges, or cannot be checked",
+        );
+    }
+    // Not ready while a fail-closed audit log cannot be written: every data request would be refused,
+    // and an orchestrator should route elsewhere. The probe is what notices recovery — without it a
+    // pod taken out of rotation would never receive the request that finds the disk has space again.
+    if audit_fail_closed() {
+        let writable = tokio::task::spawn_blocking(audit_probe_recovery)
+            .await
+            .unwrap_or(false);
+        if !writable {
+            return (
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                "audit log not writable",
+            );
+        }
+    }
     // pool.get() is blocking (r2d2/postgres block_on) and panics from an async handler
     // ("runtime within runtime"), so the DB check goes through spawn_blocking.
-    let res = tokio::task::spawn_blocking(|| match pool_for(None) {
+    let check = tokio::task::spawn_blocking(|| match pool_for(None) {
         // get_timeout, not get(): with a busy pool the probe must answer "not ready" within a second
         // rather than hang until connection_timeout — otherwise the orchestrator restarts the container
         // mid-attack and deepens the outage.
@@ -263,15 +294,18 @@ pub(crate) async fn ready_handler() -> impl axum::response::IntoResponse {
             .map(|_| ())
             .map_err(|e| e.to_string()),
         Err(e) => Err(e.clone()),
-    })
-    .await;
+    });
+    // get_timeout bounds the wait for a slot, not the validity check on the connection it hands out:
+    // against a paused database that check waits on the socket for ever, and the probe never
+    // answered (B4: `/ready` gave no response during a five-minute `docker pause`).
+    let res = tokio::time::timeout(std::time::Duration::from_secs(3), check).await;
     match res {
-        Ok(Ok(())) => (axum::http::StatusCode::OK, "ready"),
-        Ok(Err(_)) => (
+        Ok(Ok(Ok(()))) => (axum::http::StatusCode::OK, "ready"),
+        Ok(Ok(Err(_))) | Err(_) => (
             axum::http::StatusCode::SERVICE_UNAVAILABLE,
             "db unavailable",
         ),
-        Err(_) => (
+        Ok(Err(_)) => (
             axum::http::StatusCode::SERVICE_UNAVAILABLE,
             "internal error",
         ),

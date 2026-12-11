@@ -24,6 +24,117 @@ use crate::*;
 ///
 /// It runs in the background: connecting at startup would trade a lazy, diagnosable first connection
 /// for a server that will not start when the database is briefly unavailable.
+/// Under a surface allowlist, functions outside `pg_catalog` are refused unless their extension is
+/// in `MCP_TRUSTED_EXTENSIONS`. B5 found PostGIS, pgvector and TimescaleDB unusable that way — every
+/// `<->`, `ST_*` and `time_bucket` refused — with nothing at start-up saying why or what to set. This
+/// names the installed extensions the allowlist will refuse, once, in the background.
+pub(crate) fn spawn_extension_check() {
+    if !crate::surface::active() {
+        return;
+    }
+    std::thread::spawn(|| {
+        let names = crate::configured_databases();
+        let dbs: Vec<Option<String>> = if names.len() <= 1 {
+            vec![None]
+        } else {
+            names.into_iter().map(Some).collect()
+        };
+        let mut installed: Vec<String> = Vec::new();
+        for db in &dbs {
+            let Ok(v) = crate::query_catalog(
+                "SELECT extname FROM pg_extension WHERE extname <> 'plpgsql' ORDER BY 1",
+                &[],
+                db.as_deref(),
+            ) else {
+                continue; // an unreachable database is reported by everything else
+            };
+            for row in v
+                .get("rows")
+                .and_then(|r| r.as_array())
+                .into_iter()
+                .flatten()
+            {
+                if let Some(n) = row.get("extname").and_then(|x| x.as_str()) {
+                    installed.push(n.to_string());
+                }
+            }
+        }
+        let trusted = crate::tools::trusted_extensions();
+        let missing = untrusted_extensions(&installed, &trusted);
+        if !missing.is_empty() {
+            eprintln!("{}", extension_warning(&missing, &trusted));
+        }
+    });
+}
+
+/// Installed extensions that a surface allowlist will treat as code it cannot see inside.
+fn untrusted_extensions(installed: &[String], trusted: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = installed
+        .iter()
+        .filter(|e| !trusted.iter().any(|t| t.eq_ignore_ascii_case(e)))
+        .cloned()
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Extensions whose functions reach outside the database or run arbitrary code: trusting one would
+/// hand a caller a network client, the server's file system or a shell. The warning names them
+/// apart and never puts them in the value it suggests (0.1.14 review: dblink and file_fdw were in
+/// the copy-paste line).
+fn dangerous_extension(name: &str) -> bool {
+    const LISTED: &[&str] = &[
+        "dblink",
+        "postgres_fdw",
+        "file_fdw",
+        "adminpack",
+        "lo",
+        "plsh",
+        "http",
+        "pgsql-http",
+        "pg_net",
+    ];
+    let n = name.to_ascii_lowercase();
+    // Untrusted procedural languages end in `u`: plpython3u, plperlu, pltclu.
+    LISTED.contains(&n.as_str()) || (n.starts_with("pl") && n.ends_with('u'))
+}
+
+fn extension_warning(missing: &[String], trusted: &[String]) -> String {
+    let (dangerous, ordinary): (Vec<String>, Vec<String>) = missing
+        .iter()
+        .cloned()
+        .partition(|e| dangerous_extension(e));
+    let mut out = format!(
+        "WARNING: a surface allowlist is set (MCP_ALLOW_SCHEMAS / MCP_ALLOW_TABLES) and these \
+         installed extensions are not in MCP_TRUSTED_EXTENSIONS: {}. Queries that use their \
+         functions, operators or types are refused while the allowlist is active.",
+        missing.join(", ")
+    );
+    if !dangerous.is_empty() {
+        out.push_str(&format!(
+            " Do NOT trust {}: their functions reach other servers, the file system or a shell, \
+             and trusting them would hand that to every caller.",
+            dangerous.join(", ")
+        ));
+    }
+    // Last, so the value ends the line and can be copied as it stands.
+    if !ordinary.is_empty() {
+        let mut suggested: Vec<String> = trusted.to_vec();
+        suggested.extend(ordinary);
+        out.push_str(&format!(
+            " If you trust {}, set MCP_TRUSTED_EXTENSIONS={}",
+            if dangerous.is_empty() {
+                "them"
+            } else {
+                "the others"
+            },
+            suggested.join(",")
+        ));
+    }
+    out
+}
+
 pub(crate) fn spawn_redaction_verification() {
     if !validate::redaction_configured() {
         return;
@@ -194,8 +305,10 @@ pub(crate) const KNOWN_VARS: &[&str] = &[
     "MCP_ALLOW_CATALOG",
     "MCP_ALLOW_PLAINTEXT_DB",
     "MCP_ALLOW_SCHEMAS",
+    "MCP_POSTURE_RECHECK_SECS",
     "MCP_PROTOCOL_PREVIEW",
     "MCP_ALLOW_TABLES",
+    "MCP_AUDIT_FAIL_OPEN",
     "MCP_AUDIT_HMAC_KEY",
     "MCP_AUDIT_HMAC_KEYS_OLD",
     "MCP_AUDIT_HMAC_KEY_FILE",
@@ -655,7 +768,7 @@ fn part_of(b: &[char], from: usize, to: usize) -> String {
 
 /// `statement_timeout` as PostgreSQL reads it, in milliseconds: a bare number is milliseconds, and
 /// the units are ms, s, min, h and d. `None` for anything else.
-fn statement_timeout_ms(v: &str) -> Option<u64> {
+pub(crate) fn statement_timeout_ms(v: &str) -> Option<u64> {
     let v = v.trim();
     let split = v.find(|c: char| !c.is_ascii_digit()).unwrap_or(v.len());
     let (num, unit) = v.split_at(split);
@@ -715,13 +828,17 @@ pub(crate) fn preflight_config() {
         ("MCP_MAX_CONNECTIONS", false),
         ("MCP_MAX_CONNECTIONS_PER_IP", false),
         ("MCP_CONN_TIMEOUT_SECS", false),
+        ("MCP_POSTURE_RECHECK_SECS", true),
     ] {
         if let Ok(v) = std::env::var(var) {
-            // These three are read as whole numbers; "1e3" or "2.5" would pass a float check and
+            // These are read as whole numbers; "1e3" or "2.5" would pass a float check and
             // then silently fall back to the default.
             let whole = matches!(
                 var,
-                "MCP_MAX_CONNECTIONS" | "MCP_MAX_CONNECTIONS_PER_IP" | "MCP_CONN_TIMEOUT_SECS"
+                "MCP_MAX_CONNECTIONS"
+                    | "MCP_MAX_CONNECTIONS_PER_IP"
+                    | "MCP_CONN_TIMEOUT_SECS"
+                    | "MCP_POSTURE_RECHECK_SECS"
             );
             if whole
                 && v.trim().parse::<u64>().is_err()
@@ -951,6 +1068,7 @@ pub(crate) fn preflight_config() {
         "MCP_TRUST_PROXY",
         "MCP_SHOW_PARTITIONS",
         "MCP_STRUCTURED_CONTENT",
+        "MCP_AUDIT_FAIL_OPEN",
     ] {
         if let Ok(v) = std::env::var(var) {
             if !matches!(v.trim(), "0" | "1" | "true" | "false" | "") {
@@ -959,6 +1077,21 @@ pub(crate) fn preflight_config() {
                     var, v
                 ));
             }
+        }
+    }
+    // Loudly, because it lowers a guarantee: without it a failed audit write stops the result.
+    if crate::audit_log::audit_fail_open() {
+        if std::env::var("MCP_AUDIT_LOG").is_ok_and(|p| !p.trim().is_empty()) {
+            eprintln!(
+                "WARNING: MCP_AUDIT_FAIL_OPEN=1 — when the audit log cannot be written (disk full, \
+                 permissions, a removed volume) queries are still answered and their records exist \
+                 only on stderr. Unset it to refuse queries instead (the default)."
+            );
+        } else {
+            eprintln!(
+                "MCP_AUDIT_FAIL_OPEN is set but MCP_AUDIT_LOG is not, so it changes nothing: \
+                 without a log file there is no write that can fail."
+            );
         }
     }
     if let Ok(v) = std::env::var("MCP_RESERVED_AUTH_SLOTS") {
@@ -1166,6 +1299,50 @@ mod tests {
             accepted > 1000,
             "only {accepted} strings were accepted by the driver"
         );
+    }
+
+    /// B5: with an allowlist, PostGIS, pgvector and TimescaleDB were refused query by query and
+    /// nothing at start-up said which setting would allow them.
+    #[test]
+    fn extensions_the_allowlist_will_refuse_are_named_with_the_setting_that_allows_them() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let installed = s(&["postgis", "vector", "hstore", "timescaledb"]);
+        let trusted = s(&["pgcrypto", "citext", "hstore"]);
+        let missing = untrusted_extensions(&installed, &trusted);
+        assert_eq!(missing, s(&["postgis", "timescaledb", "vector"]));
+        let w = extension_warning(&missing, &trusted);
+        assert!(w.contains("postgis, timescaledb, vector"), "{w}");
+        assert!(
+            w.contains("MCP_TRUSTED_EXTENSIONS=pgcrypto,citext,hstore,postgis,timescaledb,vector"),
+            "{w}"
+        );
+        assert!(untrusted_extensions(&s(&["hstore"]), &trusted).is_empty());
+    }
+
+    /// 0.1.14 review, item 9: dblink and file_fdw were in the suggested copy-paste value.
+    #[test]
+    fn dangerous_extensions_are_never_in_the_suggested_value() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let trusted = s(&["hstore"]);
+        let missing = s(&["dblink", "file_fdw", "plpython3u", "vector", "lo"]);
+        let w = extension_warning(&missing, &trusted);
+        let suggested = w
+            .split("MCP_TRUSTED_EXTENSIONS=")
+            .nth(1)
+            .unwrap()
+            .split_whitespace()
+            .next()
+            .unwrap();
+        assert_eq!(suggested, "hstore,vector", "{w}");
+        assert!(
+            w.contains("Do NOT trust dblink, file_fdw, plpython3u, lo"),
+            "{w}"
+        );
+        // Only dangerous ones: no suggested value at all.
+        let w = extension_warning(&s(&["postgres_fdw"]), &trusted);
+        assert!(!w.contains("MCP_TRUSTED_EXTENSIONS="), "{w}");
+        assert!(w.contains("Do NOT trust postgres_fdw"), "{w}");
+        assert!(!dangerous_extension("plpgsql") && !dangerous_extension("postgis"));
     }
 
     #[test]

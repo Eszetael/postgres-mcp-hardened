@@ -195,18 +195,23 @@ pub(crate) fn build_tls() -> Result<PgTls, String> {
             ));
         }
     }
-    eprintln!(
-        "TLS: {} trust anchors ({})",
-        roots.len(),
-        match &private_ca {
-            Some(p) => format!(
-                "ONLY the CA in {} — the system store and the bundled Mozilla roots are not \
-                 trusted for this connection",
-                p
-            ),
-            None => "system + bundled Mozilla roots".to_string(),
-        }
-    );
+    // Once per process: the trust store does not change, and B4 found the line repeated after every
+    // failed connection (each diagnosis builds a TLS config), burying the error it came with.
+    static TOLD: std::sync::Once = std::sync::Once::new();
+    TOLD.call_once(|| {
+        eprintln!(
+            "TLS: {} trust anchors ({})",
+            roots.len(),
+            match &private_ca {
+                Some(p) => format!(
+                    "ONLY the CA in {} — the system store and the bundled Mozilla roots are not \
+                     trusted for this connection",
+                    p
+                ),
+                None => "system + bundled Mozilla roots".to_string(),
+            }
+        )
+    });
     let cfg = rustls::ClientConfig::builder()
         .with_root_certificates(roots)
         .with_no_client_auth();
@@ -251,6 +256,9 @@ pub(crate) static PG_POOLS: Lazy<Result<Vec<(String, PgPool)>, String>> = Lazy::
     Ok(out)
 });
 
+/// How long a request waits for a pooled connection before it is told the pool is busy.
+pub(crate) const POOL_GET_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 pub(crate) fn build_pool(url: &str) -> Result<PgPool, String> {
     let mut config = normalize_sslmode(url)
         .parse::<postgres::Config>()
@@ -270,7 +278,7 @@ pub(crate) fn build_pool(url: &str) -> Result<PgPool, String> {
     Ok(Pool::builder()
         .max_size(MAX_DB_CONNS)
         .min_idle(Some(0))
-        .connection_timeout(std::time::Duration::from_secs(5))
+        .connection_timeout(POOL_GET_TIMEOUT)
         .build_unchecked(mgr))
 }
 
@@ -592,7 +600,15 @@ pub(crate) fn pool_error_detail(db: Option<&str>) -> String {
         Err(e) => return e,
     };
     match cfg.connect(tls) {
-        Ok(_) => "connection pool exhausted — too many concurrent queries".to_string(),
+        // A fresh connection works, so the pool's own wait ran out. B4 showed this during a paused
+        // database, where "too many concurrent queries" was untrue: the pooled connections were all
+        // waiting on a server that had stopped answering.
+        Ok(_) => format!(
+            "no database connection became free within {} s — either every connection is busy \
+             with other queries, or the database accepts connections but has stopped answering \
+             on them (overloaded or paused); retry shortly",
+            POOL_GET_TIMEOUT.as_secs()
+        ),
         Err(e) => {
             eprintln!("DB CONNECT FAILED: {}", e); // full message only to the server log
             if let Some(db) = e.as_db_error() {
@@ -696,6 +712,22 @@ pub(crate) fn pool_error_detail(db: Option<&str>) -> String {
                          driver split the string at the wrong place. Percent-encode it: @ becomes \
                          %40, : becomes %3A, / becomes %2F, # becomes %23. `MCP_PASSWORD_FILE` \
                          avoids the problem entirely by keeping the password out of the URL."
+                            .to_string()
+                    } else if d.contains("connection refused") {
+                        // B4: a database container that had been stopped produced the advice
+                        // about sslmode and private CAs below, which sends the operator looking
+                        // for a certificate problem that does not exist.
+                        format!(
+                            "cannot connect to PostgreSQL: connection refused — nothing is \
+                             listening at that host and port (the database is down or restarting, \
+                             or the port is wrong){}",
+                            reachability_hint(&url)
+                                .map(|h| format!(". {}", h))
+                                .unwrap_or_default()
+                        )
+                    } else if d.contains("timed out") || d.contains("timeout") {
+                        "cannot connect to PostgreSQL: the connection attempt timed out — the host \
+                         does not answer (down, unreachable, or a firewall dropping packets)"
                             .to_string()
                     } else {
                         format!(
@@ -1047,6 +1079,33 @@ pub(crate) fn query_catalog(
     let pool = pool_for(db)?;
     let mut client = pool.get().map_err(|_| pool_error_detail(db))?;
     reset_session(&mut client)?;
+    query_catalog_on(&mut client, sql, params)
+}
+
+/// A connection of its own, outside the pool, for a check that must not wait behind the queries it
+/// is checking: the posture re-check ran on the shared pool, so a saturated pool made it fail, and
+/// a failed re-check was skipped (0.1.14 review, item 6).
+/// Every error is prefixed with [`UNREACHABLE_PREFIX`]: none of them says anything about the role.
+pub(crate) fn connect_dedicated(db: Option<&str>) -> Result<postgres::Client, String> {
+    let url = url_for(db).ok_or_else(|| format!("{UNREACHABLE_PREFIX}: no connection string"))?;
+    let mut cfg = normalize_sslmode(&url)
+        .parse::<postgres::Config>()
+        .map_err(|_| format!("{UNREACHABLE_PREFIX}: invalid connection string"))?;
+    if cfg.get_connect_timeout().is_none() {
+        cfg.connect_timeout(std::time::Duration::from_secs(10));
+    }
+    cfg.application_name("postgres-mcp-hardened posture re-check");
+    let tls = build_tls().map_err(|e| format!("{UNREACHABLE_PREFIX}: {e}"))?;
+    cfg.connect(tls)
+        .map_err(|e| format!("{UNREACHABLE_PREFIX}: {e}"))
+}
+
+/// [`query_catalog`] on a connection the caller holds.
+pub(crate) fn query_catalog_on(
+    client: &mut postgres::Client,
+    sql: &str,
+    params: &[&(dyn ToSql + Sync)],
+) -> Result<Value, String> {
     client
         .batch_execute(&format!(
             "SET statement_timeout='{}'; SET default_transaction_read_only=on;{}",

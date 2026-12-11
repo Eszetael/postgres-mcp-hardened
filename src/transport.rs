@@ -80,21 +80,42 @@ pub(crate) fn run_stdio() {
         // The same refusal HTTP gives while the start-up checks are still pending; stdio had none, so
         // `MCP_REDACT_REQUIRE_REVOKE=1` guarded the network transport and not the one most people use.
         let blocked = posture::serving_blocked_for(req.get("method").and_then(|m| m.as_str()));
-        let mut resp = match pipeline::gate(&caller_key, "stdio") {
+        // Only requests that can reach the database need an in-flight slot and a share of the
+        // pool. With four requests abandoned on a paused database, even `tools/list` was refused as
+        // "too many in flight" (0.1.14 review, item 11).
+        let gated = if posture::method_reaches_data(req.get("method").and_then(|m| m.as_str())) {
+            pipeline::gate(&caller_key, "stdio").map(Some)
+        } else {
+            pipeline::gate_rate(&caller_key, "stdio").map(|_| None)
+        };
+        let mut resp = match gated {
             Ok(_) if blocked.is_some() => {
                 json!({"error": {"code": -32000, "message": blocked.unwrap_or_default()}})
             }
-            Ok(guards) => {
-                let r = handle_request(&req);
-                drop(guards);
-                r
-            }
+            Ok(guards) => run_bounded(&req, guards),
             Err(rej) => pipeline::rejection_response(&rej, id.clone()),
         };
         resp["jsonrpc"] = serde_json::Value::String("2.0".into());
         resp["id"] = id;
         emit(resp, &mut stdout);
     }
+}
+
+/// Runs one stdio request on its own thread and waits at most [`pipeline::request_budget`] for it.
+///
+/// A thread blocked on a database that does not answer cannot be cancelled from outside, so it is
+/// left to finish on its own; it keeps the gates it passed (its share of the pool and the client's
+/// in-flight slot), which is what stops a hung database from collecting an unbounded number of
+/// abandoned threads: once those are used up, new requests are refused at once rather than queued.
+fn run_bounded(req: &Value, guards: Option<pipeline::Guards>) -> Value {
+    let req = req.clone();
+    let caller = pipeline::stdio_caller();
+    let who = pipeline::Waiter::of(&req, Some(caller.clone()));
+    pipeline::run_with_budget(pipeline::request_budget(), "stdio", who, move || {
+        let _guards = guards;
+        let _scope = audit_log::set_caller(Some(caller));
+        handle_request(&req)
+    })
 }
 
 // --- HTTP TRANSPORT ---
@@ -309,7 +330,14 @@ pub(crate) async fn mcp_handler(
     // when a single query runs until `statement_timeout` — without this one client took the whole pool.
     // Once the database pool is busy we tighten the per-client cap to 1 — an attacker then needs as
     // many addresses as there are slots, instead of four times fewer.
-    let slot = match pipeline::gate_in_flight(&key, "http") {
+    // Only requests that can reach the database take a slot or a share of the pool: with every slot
+    // held by requests stuck on a paused database, `tools/list` and `ping` were refused as "too
+    // many in flight" (0.1.14 review, item 11).
+    let reaches_db = posture::method_reaches_data(req.get("method").and_then(|m| m.as_str()));
+    let slot = match reaches_db
+        .then(|| pipeline::gate_in_flight(&key, "http"))
+        .transpose()
+    {
         Ok(g) => g,
         Err(rej) => {
             let body =
@@ -439,7 +467,7 @@ pub(crate) async fn mcp_handler(
     // orphaned work: 12 requests aborted after 0.2s left 4 backends busy, and the next request got a
     // 200 in 5 ms. Repeating that in a loop drained the whole pool from a single connection.
     // Now release happens only when the work finishes.
-    let permit = match pipeline::gate_pool("http") {
+    let permit = match reaches_db.then(|| pipeline::gate_pool("http")).transpose() {
         Ok(p) => p,
         Err(rej) => {
             let body =
@@ -566,15 +594,36 @@ pub(crate) async fn mcp_handler(
         )
             .into_response();
     }
-    let mut resp = tokio::task::spawn_blocking(move || {
+    let who = pipeline::Waiter::of(&req, caller.clone());
+    let delivery = audit_log::Delivery::new();
+    let d = delivery.clone();
+    let tool = who.tool.clone();
+    let mut work = tokio::task::spawn_blocking(move || {
         let _permit = permit; // released when the WORK ends, not when the client disconnects
         let _slot = slot;
         let _who = set_caller(caller); // identity visible to the audit on this thread
         let _rev = protocol::set_request_rev(wire_rev);
-        handle_request(&req_logic)
-    })
-    .await
-    .unwrap_or_else(|_| json!({ "error": { "code": -32603, "message": "internal task error" } }));
+        let _req = audit_log::set_request(d.clone());
+        let r = handle_request(&req_logic);
+        // `None`: the transport gave up first, and the worker has recorded the late completion.
+        d.finish(&tool).then_some(r)
+    });
+    // The same bound stdio has: an answer, rather than a socket the connection clock closes later
+    // with nothing in it. The work itself keeps its permit until it ends (see above).
+    let budget = pipeline::request_budget();
+    let internal = || json!({ "error": { "code": -32603, "message": "internal task error" } });
+    let mut resp = match tokio::time::timeout(budget, &mut work).await {
+        Ok(r) => r.ok().flatten().unwrap_or_else(internal),
+        Err(_) if delivery.abandon() => {
+            who.record_timeout("http", &delivery);
+            pipeline::timeout_response(budget)
+        }
+        // The worker claimed the result just before the budget ran out: it is on its way.
+        Err(_) => match tokio::time::timeout(budget, &mut work).await {
+            Ok(r) => r.ok().flatten().unwrap_or_else(internal),
+            Err(_) => pipeline::timeout_response(budget),
+        },
+    };
 
     // 3. Fill in the JSON-RPC fields
     resp["jsonrpc"] = serde_json::Value::String("2.0".into());
