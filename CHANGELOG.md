@@ -1,5 +1,33 @@
 # Changelog
 
+## Unreleased
+
+### Fixes
+
+- **A connection's lifetime no longer cuts a request in progress.** A connection lives at most ten
+  `MCP_CONN_TIMEOUT_SECS` budgets. At that point the server returned I/O errors on the socket
+  whatever it was doing, so a request that had arrived just before was dropped: the client got
+  `RemoteDisconnected` or `BrokenPipe` instead of the answer, while the query may have run and its
+  audit record said `allowed`. A 48-hour soak with `MCP_CONN_TIMEOUT_SECS=60` lost four or five
+  requests every ten minutes this way. Now the lifetime ends a connection only between requests. A
+  request whose first byte arrived before the end of life is finished under its own budget, which
+  still bounds a client that dribbles the request or reads the response slowly, so a connection
+  lives at most one budget past its lifetime. Responses written in the last keep-alive wait before
+  the end (15 s, or the budget if smaller) carry `Connection: close`, and the server closes the
+  connection after the response, so a keep-alive client opens a new connection instead of sending
+  its next request into one that is about to close. A connection idle at its end of life is closed
+  as before. The slow-client limits from 0.1.12 (dribbled headers and bodies, slow reads, idle
+  keep-alive, per-address and global caps) are unchanged. Measured with a keep-alive client sending
+  back-to-back requests on one connection for 3 minutes at `MCP_CONN_TIMEOUT_SECS=5`: 0.1.14 lost a
+  request at every 50 s boundary; now there are no transport errors and the connection is recycled
+  with `Connection: close`.
+- **`describe_table` works for a role with column-level `SELECT`.** It checked the table privilege,
+  so a table the role could read only through column grants (the setup `--print-setup-sql` writes
+  when `MCP_REDACT_COLUMNS` is set) was reported as "not found or not visible to this role". It now
+  checks each column and lists only the columns the role can read; a column it cannot read is left
+  out, name and type included. The same rule applies to the column a foreign key points at. A
+  redacted column the role can still read is listed and marked as before.
+
 ## 0.1.14 — 2026-12-11 — readiness
 
 The release that makes the server safe to run in front of a customer's database: the constant-folding
