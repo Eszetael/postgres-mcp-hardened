@@ -19,7 +19,13 @@
 //!   after it.
 //! * A connection waiting for its next request (keep-alive, or never used) is closed after 15 s, or
 //!   after the budget if that is shorter.
-//! * No connection lives longer than ten budgets, however active it is.
+//! * No connection takes a new request after ten budgets, however active it is. The lifetime ends a
+//!   connection only between requests: a request whose first byte arrived in time finishes under its
+//!   own budget (so at most one budget past the lifetime), and a response written within one
+//!   keep-alive wait of the end carries `Connection: close`, so the client opens a new connection
+//!   instead of sending its next request into one that is about to close. Until 0.1.15 the lifetime
+//!   cut whatever was in progress: a 48-hour soak lost four or five responses every ten minutes, some
+//!   of them for queries that had run and were audited as allowed.
 //!
 //! The request clock is deliberately "time to first response byte", not "time to finish the
 //! headers": below HTTP there is no telling where the headers end, and the response is the one
@@ -79,21 +85,47 @@ pub(crate) fn timeout() -> Duration {
 
 /// The peer address as the handlers see it. `axum` only implements `Connected` for its own listener,
 /// and the orphan rule keeps us from adding that for `SocketAddr`, so the address travels in a
-/// wrapper of ours that dereferences to it.
+/// wrapper of ours that dereferences to it. It also carries the moment from which the connection's
+/// responses must say it is closing (see [`close_near_end_of_life`]).
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Peer(pub(crate) SocketAddr);
+pub(crate) struct Peer {
+    addr: SocketAddr,
+    last_call: Instant,
+}
 
 impl std::ops::Deref for Peer {
     type Target = SocketAddr;
     fn deref(&self) -> &SocketAddr {
-        &self.0
+        &self.addr
     }
 }
 
 impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, Limited>> for Peer {
     fn connect_info(stream: axum::serve::IncomingStream<'_, Limited>) -> Self {
-        Peer(*stream.remote_addr())
+        Peer {
+            addr: *stream.remote_addr(),
+            last_call: stream.io().last_call,
+        }
     }
+}
+
+/// Middleware: a response written when the connection has less than one keep-alive wait left to live
+/// says `Connection: close`, and hyper closes the connection once it has been sent. Without it the
+/// lifetime ended the connection under the client — mid-response, or just as the client sent its next
+/// request on a connection it had every reason to think was open.
+pub(crate) async fn close_near_end_of_life(
+    axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<Peer>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let mut resp = next.run(req).await;
+    if Instant::now() >= peer.last_call {
+        resp.headers_mut().insert(
+            axum::http::header::CONNECTION,
+            axum::http::HeaderValue::from_static("close"),
+        );
+    }
+    resp
 }
 
 /// The three clocks of a connection.
@@ -303,8 +335,12 @@ pub(crate) struct Guarded {
     _permit: OwnedSemaphorePermit,
     clocks: Clocks,
     timer: Pin<Box<Sleep>>,
-    /// when the connection must close whatever it is doing
+    /// after this, no new request is taken; one already started may finish
     end_of_life: Instant,
+    /// end of life plus one budget: the connection closes whatever it is doing
+    hard_end: Instant,
+    /// responses from here on say `Connection: close` (one keep-alive wait before the end of life)
+    last_call: Instant,
     /// A request has started and no response byte has gone out yet.
     receiving: bool,
     /// The idle clock is running (the server is waiting for the next request).
@@ -335,6 +371,8 @@ impl Guarded {
                 (now + clocks.idle).min(end_of_life),
             )),
             end_of_life,
+            hard_end: end_of_life + clocks.budget,
+            last_call: end_of_life.checked_sub(clocks.idle).unwrap_or(now),
             receiving: false,
             idle_armed: true,
             slot,
@@ -344,9 +382,10 @@ impl Guarded {
         }
     }
 
-    /// Restarts the clock at `d` from now, never past the end of life.
+    /// Restarts the clock at `d` from now, never past the hard end (the end of life plus one budget:
+    /// only a request started before the end of life can be running then).
     fn restart(&mut self, d: Duration) {
-        let at = (Instant::now() + d).min(self.end_of_life);
+        let at = (Instant::now() + d).min(self.hard_end);
         self.timer.as_mut().reset(at);
     }
 
@@ -376,14 +415,16 @@ impl Guarded {
         None
     }
 
-    /// The checks a Ready result goes through: a connection that never waits still ages.
+    /// The checks a Ready result goes through: a connection that never waits still ages. Past the
+    /// end of life only a request already started may still be read or answered (see `poll_read`),
+    /// and nothing at all past the hard end.
     fn past_end(&self) -> Option<io::Error> {
         if self.slot.evicted.load(Ordering::SeqCst) {
             return Some(closed(
                 "connection closed to make room for a newer one from the same address",
             ));
         }
-        (Instant::now() >= self.end_of_life).then(timed_out)
+        (Instant::now() >= self.hard_end).then(timed_out)
     }
 }
 
@@ -424,6 +465,12 @@ impl AsyncRead for Guarded {
         match Pin::new(&mut this.inner).poll_read(cx, buf) {
             Poll::Ready(Ok(())) => {
                 if buf.filled().len() > before {
+                    // A new request after the end of life is not taken. One that started before it
+                    // (`receiving`) goes on under its budget, and so does a response still being
+                    // written, whose reads only look for the client hanging up.
+                    if !this.receiving && Instant::now() >= this.end_of_life {
+                        return Poll::Ready(Err(timed_out()));
+                    }
                     this.touch();
                     this.idle_armed = false;
                     // Bytes arrived. If we were idle, the clock now runs against the first response
@@ -742,5 +789,155 @@ mod tests {
         };
         assert_eq!(err.unwrap().kind(), io::ErrorKind::TimedOut);
         assert!(started.elapsed() >= Duration::from_millis(900));
+    }
+
+    /// A request that starts just before the end of life is no longer cut: its bytes keep arriving
+    /// after it, and it is closed only by its own budget, one budget past the lifetime at most.
+    #[tokio::test]
+    async fn a_request_dribbled_from_just_before_the_end_of_life_runs_on_its_own_budget() {
+        let (mut lim, addr) = listener(8, 8, clocks(400, 600, 600)).await;
+        let mut c = TcpStream::connect(addr).await.unwrap();
+        let (mut io, _) = lim.accept().await;
+        let started = std::time::Instant::now();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let writer = tokio::spawn(async move {
+            for _ in 0..40 {
+                if c.write_all(b"X").await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        });
+        let mut b = [0u8; 64];
+        let mut got = 0;
+        let err = loop {
+            match io.read(&mut b).await {
+                Ok(0) => panic!("closed without a timeout"),
+                Ok(n) => got += n,
+                Err(e) => break e,
+            }
+        };
+        let took = started.elapsed();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(got > 3, "bytes after the end of life were read: {got}");
+        assert!(
+            took >= Duration::from_millis(800),
+            "cut at the lifetime: {took:?}"
+        );
+        assert!(
+            took < Duration::from_millis(1_400),
+            "past one budget: {took:?}"
+        );
+        writer.abort();
+    }
+
+    /// The listener as `run_http` builds it, with one route that sleeps `?ms` before answering.
+    async fn http_server(c: Clocks) -> SocketAddr {
+        use axum::extract::Query;
+        async fn slow(Query(q): Query<HashMap<String, u64>>) -> &'static str {
+            tokio::time::sleep(Duration::from_millis(q.get("ms").copied().unwrap_or(0))).await;
+            "done"
+        }
+        let (lim, addr) = listener(8, 8, c).await;
+        let app = axum::Router::new()
+            .route("/", axum::routing::get(slow))
+            .layer(axum::middleware::from_fn(close_near_end_of_life));
+        tokio::spawn(async move {
+            axum::serve(lim, app.into_make_service_with_connect_info::<Peer>())
+                .await
+                .unwrap()
+        });
+        addr
+    }
+
+    /// One keep-alive request; returns the lower-cased head and the body.
+    async fn get(c: &mut TcpStream, ms: u64) -> io::Result<(String, Vec<u8>)> {
+        c.write_all(format!("GET /?ms={ms} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes())
+            .await?;
+        let mut raw = Vec::new();
+        let mut b = [0u8; 1024];
+        let end = loop {
+            if let Some(i) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                break i + 4;
+            }
+            let n = c.read(&mut b).await?;
+            if n == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            raw.extend_from_slice(&b[..n]);
+        };
+        let head = String::from_utf8_lossy(&raw[..end]).to_ascii_lowercase();
+        let len: usize = head
+            .lines()
+            .find_map(|l| l.strip_prefix("content-length:"))
+            .map(|v| v.trim().parse().unwrap())
+            .unwrap();
+        let mut body = raw[end..].to_vec();
+        while body.len() < len {
+            let n = c.read(&mut b).await?;
+            if n == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            body.extend_from_slice(&b[..n]);
+        }
+        Ok((head, body))
+    }
+
+    /// The 0.1.15 fix. A request that arrives just before the end of life and is answered after it
+    /// gets its whole response, marked `Connection: close`, and only then does the socket close.
+    /// Earlier responses on the same connection keep it open.
+    #[tokio::test]
+    async fn a_request_started_just_before_the_end_of_life_is_answered_then_closed() {
+        let addr = http_server(clocks(2_000, 300, 1_000)).await;
+        let started = std::time::Instant::now();
+        let mut c = TcpStream::connect(addr).await.unwrap();
+        let (head, body) = get(&mut c, 0).await.unwrap();
+        assert!(!head.contains("connection: close"), "{head}");
+        assert_eq!(body, b"done");
+        tokio::time::sleep(Duration::from_millis(850).saturating_sub(started.elapsed())).await;
+        let (head, body) = get(&mut c, 400)
+            .await
+            .expect("the response must arrive whole");
+        assert!(
+            started.elapsed() > Duration::from_millis(1_000),
+            "answered after the end of life"
+        );
+        assert!(head.starts_with("http/1.1 200"), "{head}");
+        assert!(head.contains("connection: close"), "{head}");
+        assert_eq!(body, b"done");
+        let mut b = [0u8; 8];
+        let n = tokio::time::timeout(Duration::from_millis(500), c.read(&mut b))
+            .await
+            .expect("the server closes after the response");
+        assert_eq!(n.unwrap_or(0), 0);
+    }
+
+    /// A client that never pauses still loses the connection, cleanly: every request it sent is
+    /// answered, the last answer says `Connection: close`, and the end comes within one budget of the
+    /// lifetime.
+    #[tokio::test]
+    async fn an_always_busy_http_connection_is_recycled_without_losing_a_response() {
+        let addr = http_server(clocks(500, 200, 1_000)).await;
+        let started = std::time::Instant::now();
+        let mut c = TcpStream::connect(addr).await.unwrap();
+        let mut served = 0;
+        loop {
+            let (head, body) = get(&mut c, 30).await.expect("no request may be lost");
+            assert_eq!(body, b"done");
+            served += 1;
+            if head.contains("connection: close") {
+                break;
+            }
+            assert!(started.elapsed() < Duration::from_secs(3), "never closed");
+        }
+        let mut b = [0u8; 8];
+        let n = tokio::time::timeout(Duration::from_millis(500), c.read(&mut b))
+            .await
+            .expect("the server closes after the response");
+        assert_eq!(n.unwrap_or(0), 0);
+        let took = started.elapsed();
+        assert!(served > 5, "{served}");
+        assert!(took >= Duration::from_millis(800), "{took:?}");
+        assert!(took < Duration::from_millis(1_500), "{took:?}");
     }
 }

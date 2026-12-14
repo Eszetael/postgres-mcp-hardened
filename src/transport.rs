@@ -138,7 +138,12 @@ pub(crate) async fn run_http() {
             "/.well-known/mcp/server-card.json",
             get(server_card_handler),
         )
-        .with_state(state);
+        .with_state(state)
+        // Every response, the fallback's included: near the end of its life a connection is closed
+        // after the response, never under it (see `conn_limit`).
+        .layer(axum::middleware::from_fn(
+            conn_limit::close_near_end_of_life,
+        ));
 
     // A port already in use is the most ordinary thing that can go wrong on someone else's machine:
     // a CI runner sharing a host, a second instance, a service that took 8080 first. A server whose
