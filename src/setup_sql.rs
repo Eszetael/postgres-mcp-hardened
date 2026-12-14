@@ -340,7 +340,7 @@ fn render(
         s.push_str("--    A bare `REVOKE SELECT (col) ON t` is SILENTLY A NO-OP while the role holds SELECT\n");
         s.push_str("--    on the whole table. The table-level REVOKE has to come first, then a GRANT of the\n");
         s.push_str("--    columns that stay. Consequence: PostgreSQL then refuses `SELECT *` on that table,\n");
-        s.push_str("--    so callers name columns — describe_table lists them and marks the missing one.\n");
+        s.push_str("--    so callers name columns; describe_table lists the readable ones.\n");
     }
     for g in redacting {
         let keep = g

@@ -190,7 +190,7 @@ pub(crate) fn spawn_redaction_verification() {
                     }
                     eprintln!(
                         "  -- note: with column-level grants PostgreSQL refuses `SELECT *` on that table, so \
-                         callers must name columns; describe_table lists them and marks the redacted one."
+                         callers must name columns; describe_table lists the ones the role can read."
                     );
                     eprintln!(
                         "(set MCP_REDACT_REQUIRE_REVOKE=1 to make this fatal instead of advisory)"

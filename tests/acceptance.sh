@@ -1704,6 +1704,15 @@ case "$c" in *'"result"'*protocolVersion*) ok "the same over HTTP: initialize pa
 docker exec acc_pg psql -U postgres -qc "CREATE ROLE acc_rv LOGIN PASSWORD 'rv'; GRANT CONNECT ON DATABASE postgres TO acc_rv; GRANT USAGE ON SCHEMA public TO acc_rv; GRANT SELECT (id, name) ON customers TO acc_rv;" >/dev/null
 r=$( (echo "$INIT"; sleep 4; echo "$QCALL"; sleep 2) | env DATABASE_URL="postgres://acc_rv:rv@127.0.0.1:$PGPORT_ACC/postgres" MCP_REDACT_COLUMNS=email MCP_REDACT_REQUIRE_REVOKE=1 timeout 12 "$BIN" --stdio 2>/dev/null)
 case "$r" in *'"id":1'*'"result"'*) case "$(echo "$r" | grep '"id":2')" in *'"result"'*) ok "a revoked column over stdio: initialize at once, queries after the check";; *) no "query refused after verification (stdio)" "$r";; esac;; *) no "initialize refused (stdio, revoked role)" "$r";; esac
+# 0.1.15: describe_table checked the TABLE privilege, so the column grant above (what
+# --print-setup-sql writes for a redacted column) made the table "not found or not visible".
+start DATABASE_URL="postgres://acc_rv:rv@127.0.0.1:$PGPORT_ACC/postgres" MCP_REDACT_COLUMNS=email MCP_RATE_RPM=0
+r=$(tool describe_table '{"schema":"public","table":"customers"}' | body)
+case "$r" in *'"column_name":"id"'*'"column_name":"name"'*) ok "describe_table works for a role with column-level SELECT";; *) no "describe_table refused a column-grant role" "$r";; esac
+case "$r" in *email*) no "describe_table showed a column the role cannot read" "$r";; *) ok "and lists only the columns the role can read";; esac
+r=$(tool describe_table '{"schema":"public","table":"orders"}' | body)
+case "$r" in *"not found or not visible"*) ok "a table with no readable column is still not visible";; *) no "describe_table showed a table the role cannot read" "$r";; esac
+stop
 # G4: a connection that starts a request and never finishes it is closed
 start DATABASE_URL="$URL" MCP_CONN_TIMEOUT_SECS=3 MCP_STATEMENT_TIMEOUT=0
 python3 - "$PORT" <<'PY4' && ok "a stalled connection is closed after MCP_CONN_TIMEOUT_SECS" || no "a stalled connection was left open" ""

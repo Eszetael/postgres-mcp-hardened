@@ -493,6 +493,9 @@ pub(crate) fn handle_describe_table(args: &Value) -> Value {
         "        JOIN pg_attribute a2 ON a2.attrelid = con.confrelid ",
         "             AND a2.attnum = con.confkey[array_position(con.conkey, a.attnum)] ",
         "        WHERE con.contype = 'f' AND con.conrelid = rel.oid AND a.attnum = ANY (con.conkey) ",
+        // The same rule for the column a foreign key points at: its name is shown only if the
+        // role could read it.
+        "          AND has_column_privilege(con.confrelid, a2.attnum, 'SELECT') ",
         "        LIMIT 1) AS references_column, ",
         "       obj_description(rel.oid) AS table_description ",
         "FROM pg_class rel ",
@@ -501,7 +504,11 @@ pub(crate) fn handle_describe_table(args: &Value) -> Value {
         "LEFT JOIN pg_attrdef ad ON ad.adrelid = rel.oid AND ad.adnum = a.attnum ",
         "LEFT JOIN pg_index i ON i.indrelid = rel.oid AND i.indisprimary AND a.attnum = ANY (i.indkey) ",
         "WHERE ns.nspname = $1 AND rel.relname = $2 AND rel.relkind IN ('r','p','v','m','f') ",
-        "  AND has_table_privilege(rel.oid, 'SELECT') ",
+        // Column by column, not the table as a whole. The setup `--print-setup-sql` writes for a
+        // redacted column grants SELECT on the other columns only, and a table-level check called
+        // that table "not found" (until 0.1.15). `has_column_privilege` is also true when the table
+        // itself is granted; a column the role cannot read is left out, name and type included.
+        "  AND has_column_privilege(rel.oid, a.attnum, 'SELECT') ",
         "ORDER BY a.attnum"
     );
     if let Some(e) = schema_missing(schema, db) {
