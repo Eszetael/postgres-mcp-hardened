@@ -26,7 +26,15 @@
   when `MCP_REDACT_COLUMNS` is set) was reported as "not found or not visible to this role". It now
   checks each column and lists only the columns the role can read; a column it cannot read is left
   out, name and type included. The same rule applies to the column a foreign key points at. A
-  redacted column the role can still read is listed and marked as before.
+  redacted column the role can still read is listed and marked as before. A generated column's
+  expression is shown only when the role can read every column it is computed from; otherwise
+  `column_default` is null, and the new `is_generated` field still says the column is generated
+  (`right(ssn, 4)` named `ssn` to a role that could not read it). `list_tables` and
+  `resources/list` now list tables readable through column grants as well.
+- **`Expect: 100-continue` near the end of a connection's life.** Sending `100 Continue` counted as
+  the start of the response, so a body that arrived after the end of life was refused, and a
+  dribbled body got a second budget. The interim response now leaves the request in progress and
+  its clock running.
 
 ## 0.1.14 — 2026-12-11 — readiness
 
