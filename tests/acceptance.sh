@@ -1763,7 +1763,8 @@ start DATABASE_URL="$URL" MCP_REDACT_COLUMNS=ssn MCP_RATE_RPM=0
 # Whole rows: once a view also names a column of the table, PostgreSQL records only that column, so
 # `e::text`, `to_jsonb(e)` and a whole-row subquery were missed (0.1.15 review).
 for sql in "SELECT s FROM acc_v_ren" "SELECT id FROM acc_v_where" "SELECT s FROM acc_v_vv" "SELECT s FROM acc_m_ren" \
-           "SELECT t FROM acc_v_wr1" "SELECT t FROM acc_v_wr2" "SELECT j FROM acc_v_json"; do
+           "SELECT t FROM acc_v_wr1" "SELECT t FROM acc_v_wr2" "SELECT j FROM acc_v_json" \
+           "SELECT * FROM (TABLE acc_v_ren) s" "WITH c AS (TABLE acc_v_ren) SELECT * FROM c" "SELECT EXISTS (TABLE acc_v_where)"; do
   r=$(tool query "{\"sql\":\"$sql\"}" | body)
   case "$r" in ERROR:*public.emp.ssn*) ok "a view over a redacted column is refused: $sql";; *) no "A VIEW OVER A REDACTED COLUMN WAS READ" "$sql -> $r";; esac
 done

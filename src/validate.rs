@@ -1613,6 +1613,32 @@ fn relations_in(ast: &[Statement]) -> Vec<(String, String)> {
             }
             ControlFlow::Continue(())
         }
+        /// `TABLE v` names `v` without a table factor (0.1.15 review: `(TABLE v)` in a subquery,
+        /// CTE or `EXISTS` skipped the view refusal), so query bodies are read too.
+        fn pre_visit_query(&mut self, q: &Query) -> ControlFlow<()> {
+            fn bodies(se: &SetExpr, out: &mut Vec<(String, String)>) {
+                match se {
+                    SetExpr::Table(t) => {
+                        if let Some(name) = &t.table_name {
+                            out.push((
+                                t.schema_name
+                                    .as_ref()
+                                    .map(|s| s.value.to_lowercase())
+                                    .unwrap_or_default(),
+                                name.value.to_lowercase(),
+                            ));
+                        }
+                    }
+                    SetExpr::SetOperation { left, right, .. } => {
+                        bodies(left, out);
+                        bodies(right, out);
+                    }
+                    _ => {}
+                }
+            }
+            bodies(&q.body, &mut self.0);
+            ControlFlow::Continue(())
+        }
     }
     let mut c = Collector(Vec::new());
     for st in ast {
@@ -6376,6 +6402,11 @@ mod join_oracle_tests {
             "SELECT e.id FROM emp e JOIN zz_emp_v_ut v USING (id)",
             "SELECT id FROM emp WHERE id IN (SELECT id FROM zz_emp_v_ut)",
             "WITH x AS (SELECT * FROM zz_emp_v_ut) SELECT 1 FROM x",
+            // `TABLE v` names the view without a table factor (0.1.15 review)
+            "SELECT * FROM (TABLE zz_emp_v_ut) s",
+            "WITH c AS (TABLE zz_emp_v_ut) SELECT * FROM c",
+            "SELECT EXISTS (TABLE zz_emp_v_ut)",
+            "SELECT 1 UNION ALL TABLE public.zz_emp_v_ut",
         ] {
             let e = validate_readonly(sql).expect_err(sql).to_string();
             assert!(
