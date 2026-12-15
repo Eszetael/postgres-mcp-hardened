@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.15 — 2026-12-15 — redaction through views and generated columns, connection lifetime
 
 ### Security — read before upgrading
 
