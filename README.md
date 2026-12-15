@@ -164,10 +164,10 @@ hidden, in [`THREAT_MODEL.md`](THREAT_MODEL.md).
 
 ## Latest release
 
-Version 0.1.14 is the readiness release. The audit log is fail-closed by default (`MCP_AUDIT_FAIL_OPEN=1` restores the old behaviour), and the role is re-checked every 60 s,
-refusing data requests once it gains new privileges. The constant-folding size check is now a model over every constant subtree; it needs a memory limit on the database as a backstop.
-Behaviour change: user-defined and extension functions called with only constant arguments are refused unless listed in `MCP_ALLOW_FUNCTIONS`. The most recent advisory is
-[GHSA-v95g-m94v-r9fq](https://github.com/Eszetael/postgres-mcp-hardened/security/advisories/GHSA-v95g-m94v-r9fq) (0.1.12 and older). Details in [`CHANGELOG.md`](CHANGELOG.md#0114--2026-12-11--readiness); upgrade from 0.1.13 and older.
+Version 0.1.15 is a security release. Redaction (`MCP_REDACT_COLUMNS`) could be bypassed through views, materialized views and generated columns that read a redacted column, including under
+`MCP_REDACT_REQUIRE_REVOKE=1`: [GHSA-cc72-8pjp-7c27](https://github.com/Eszetael/postgres-mcp-hardened/security/advisories/GHSA-cc72-8pjp-7c27) (0.1.14 and older). Such objects are now found at start-up and refused.
+Behaviour change: strict mode now needs `MCP_POSTURE_RECHECK_SECS` > 0 and refuses to start while the role can read such an object. A connection's lifetime no longer cuts a request in progress.
+Details in [`CHANGELOG.md`](CHANGELOG.md#0115--2026-12-15--redaction-through-views-and-generated-columns-connection-lifetime); upgrade from 0.1.14 and older.
 
 ## `postgres-mcp-hardened` vs the archived original
 
