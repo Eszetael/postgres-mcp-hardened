@@ -1,5 +1,124 @@
 # Changelog
 
+## 0.1.15 — 2026-12-15 — redaction through views and generated columns, connection lifetime
+
+### Security — read before upgrading
+
+- **Releases up to and including 0.1.14 return the values of generated columns computed from a
+  redacted column.** Redaction matches column names, and a generated column has its own name. With
+  `MCP_REDACT_COLUMNS=ssn` and a column `ssn_last4 GENERATED ALWAYS AS (right(ssn, 4))`,
+  `SELECT ssn_last4 FROM emp` returned the last four digits; `ssn_copy GENERATED ALWAYS AS (ssn)`
+  returned the whole value; `WHERE ssn_last4 = '6789'` and `JOIN ... USING (ssn_last4)` answered as
+  oracles. `MCP_REDACT_REQUIRE_REVOKE=1` did not help: a role that could read `ssn_last4` but
+  not `ssn` was reported as "verified" and served. Affected: every release with `MCP_REDACT_COLUMNS`
+  (0.1.0 to 0.1.14), on PostgreSQL 12 or later (generated columns), when a table has a generated
+  column whose expression reads a redacted column and the role can SELECT that column. Not affected:
+  deployments without such columns.
+  Now, at start-up, the server asks each database (`pg_depend`, same table, followed transitively)
+  which generated columns are computed from a redacted column and redacts them too, by name, like
+  the configured ones: the validator refuses them, results mask them, `describe_table` marks them,
+  and the start-up log names each one. Data is not served until this has been resolved once, and it
+  is refreshed on the posture re-check schedule (`MCP_POSTURE_RECHECK_SECS`). Under
+  `MCP_REDACT_REQUIRE_REVOKE=1` a role that can read a derived column is refused, with the `REVOKE`
+  and `GRANT` that fix it. Being name-based, a column with the same name in another table is
+  redacted as well.
+- **Releases up to and including 0.1.14 return redacted values through views, including under
+  `MCP_REDACT_REQUIRE_REVOKE=1`.** A view runs with its owner's privileges, so after
+  `CREATE VIEW v AS SELECT id, ssn AS s FROM emp` and `GRANT SELECT ON v`, `SELECT s FROM v` returned
+  every value even to a role with no privilege on `emp.ssn`, and the start-up check, which looked
+  for columns named `ssn`, printed "verified". A view that only filters on the column
+  (`WHERE ssn LIKE '123%'`) answered questions about it; materialized views and views of such views
+  did the same. Affected: every release with `MCP_REDACT_COLUMNS` (0.1.0 to 0.1.14), any PostgreSQL
+  version, whenever the role can SELECT from a view or materialized view whose definition reads a
+  redacted column. Now each such view is found through `pg_depend` (directly, as a whole row, or
+  through other views, and over the generated columns above), named once in the start-up log,
+  marked in `list_tables` and `describe_table`, and every query that names it is refused, whatever
+  it selects. Under `MCP_REDACT_REQUIRE_REVOKE=1` a role that can SELECT from one is refused, with a
+  `REVOKE SELECT ON <view> FROM <role>` for each. A `security_invoker` view (PostgreSQL 15 and later)
+  is checked by PostgreSQL with the caller's own privileges, so it does not fail the start-up check;
+  queries naming it are still refused, which is the simpler rule. Discovery runs at start-up and on
+  the posture re-check schedule, and no data is served until it has run once. A whole row
+  (`e::text`, `to_jsonb(e)`, `(SELECT x FROM emp x ...)`) leaves no dependency of its own in
+  PostgreSQL when the view also names a column of the table (it records a whole-table dependency
+  only when the view names none), so a view counts as soon as it reads
+  a table with a redacted column and contains any whole-row reference; a view with a whole-row
+  reference to some other table in the same definition is refused too. A view that names no
+  column at all (`SELECT count(*) FROM emp`) is not refused.
+- **What strict mode establishes.** At start-up and on each posture re-check, `MCP_REDACT_REQUIRE_REVOKE=1` confirms the role holds no
+  SELECT on any listed column, on a generated column computed from one, or on any view or
+  materialized view that reads one (by column or whole row) and is not `security_invoker`. It does
+  not cover code that runs with someone else's privileges where PostgreSQL records no column
+  dependency: `SECURITY DEFINER` functions, foreign tables and other server-side credentials, and
+  copies of the data under other names. Objects created between re-checks are covered from the next
+  re-check and served until then. "Verified" means the listed privileges were absent when checked. In strict mode the
+  start-up log also lists the `SECURITY DEFINER` functions (outside `pg_catalog`) the role can
+  execute and the foreign tables it can read, so they can be revoked where not needed.
+- **What to check now, on any version.** In psql, as a superuser, with your `MCP_REDACT_COLUMNS`
+  list and your server's role, this lists every view and materialized view that reads a redacted
+  column and whether the role can read it; revoke SELECT on each one marked `true`:
+
+  ```sql
+  WITH RECURSIVE dv AS (
+    SELECT r.ev_class AS view FROM pg_rewrite r
+    JOIN pg_depend d ON d.classid = 'pg_rewrite'::regclass AND d.objid = r.oid
+         AND d.refclassid = 'pg_class'::regclass AND d.refobjid <> r.ev_class
+    JOIN pg_attribute a ON a.attrelid = d.refobjid AND a.attnum > 0
+         AND (a.attnum = d.refobjsubid OR r.ev_action::text LIKE '%:varattno 0 %')
+    WHERE lower(a.attname) = ANY (ARRAY['ssn'])          -- your MCP_REDACT_COLUMNS
+    UNION
+    SELECT r.ev_class FROM dv
+    JOIN pg_depend d ON d.classid = 'pg_rewrite'::regclass AND d.refobjid = dv.view
+    JOIN pg_rewrite r ON r.oid = d.objid AND r.ev_class <> dv.view)
+  SELECT DISTINCT dv.view::regclass AS view,
+         has_table_privilege('mcp_reader', dv.view, 'SELECT')        -- your server's role
+           OR has_any_column_privilege('mcp_reader', dv.view, 'SELECT') AS role_can_read
+  FROM dv JOIN pg_class c ON c.oid = dv.view WHERE c.relkind IN ('v', 'm');
+  ```
+
+  Generated columns computed from a redacted column show up with
+  `SELECT attrelid::regclass, attname FROM pg_attribute WHERE attgenerated <> ''` and a look at
+  their expressions.
+- **Upgrade note.** A deployment with `MCP_REDACT_REQUIRE_REVOKE=1` whose role can read such a
+  column or view will refuse to start after upgrading until the printed statements are run.
+  `MCP_REDACT_REQUIRE_REVOKE=1` together with `MCP_POSTURE_RECHECK_SECS=0` now refuses to start:
+  views and generated columns are found at start-up and on each re-check, so with the re-check off
+  one created later would be served until restart. With the re-check on, an object created between
+  two re-checks is served until the next one (60 s by default).
+
+### Fixes
+
+- **A connection's lifetime no longer cuts a request in progress.** A connection lives at most ten
+  `MCP_CONN_TIMEOUT_SECS` budgets. At that point the server returned I/O errors on the socket
+  whatever it was doing, so a request that had arrived just before was dropped: the client got
+  `RemoteDisconnected` or `BrokenPipe` instead of the answer, while the query may have run and its
+  audit record said `allowed`. A 48-hour soak with `MCP_CONN_TIMEOUT_SECS=60` lost four or five
+  requests every ten minutes this way. Now the lifetime ends a connection only between requests. A
+  request whose first byte arrived before the end of life is finished under its own budget, which
+  still bounds a client that dribbles the request or reads the response slowly, so a connection
+  lives at most one budget past its lifetime. Responses written in the last keep-alive wait before
+  the end (15 s, or the budget if smaller) carry `Connection: close`, and the server closes the
+  connection after the response, so a keep-alive client opens a new connection instead of sending
+  its next request into one that is about to close. A connection idle at its end of life is closed
+  as before. The slow-client limits from 0.1.12 (dribbled headers and bodies, slow reads, idle
+  keep-alive, per-address and global caps) are unchanged. Measured with a keep-alive client sending
+  back-to-back requests on one connection for 3 minutes at `MCP_CONN_TIMEOUT_SECS=5`: 0.1.14 lost a
+  request at every 50 s boundary; now there are no transport errors and the connection is recycled
+  with `Connection: close`.
+- **`describe_table` works for a role with column-level `SELECT`.** It checked the table privilege,
+  so a table the role could read only through column grants (the setup `--print-setup-sql` writes
+  when `MCP_REDACT_COLUMNS` is set) was reported as "not found or not visible to this role". It now
+  checks each column and lists only the columns the role can read; a column it cannot read is left
+  out, name and type included. The same rule applies to the column a foreign key points at. A
+  redacted column the role can still read is listed and marked as before. A generated column's
+  expression is shown only when the role can read every column it is computed from; otherwise
+  `column_default` is null, and the new `is_generated` field still says the column is generated
+  (`right(ssn, 4)` named `ssn` to a role that could not read it). `list_tables` and
+  `resources/list` now list tables readable through column grants as well.
+- **`Expect: 100-continue` near the end of a connection's life.** Sending `100 Continue` counted as
+  the start of the response, so a body that arrived after the end of life was refused, and a
+  dribbled body got a second budget. The interim response now leaves the request in progress and
+  its clock running.
+
 ## 0.1.14 — 2026-12-11 — readiness
 
 The release that makes the server safe to run in front of a customer's database: the constant-folding

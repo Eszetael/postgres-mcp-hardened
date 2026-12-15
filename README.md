@@ -359,7 +359,7 @@ Beyond unit tests, the repository carries two harnesses that run in CI on every 
 - `--fuzz` — a deterministic fuzzer that mutates a corpus of known writes with transformations
   that do not change SQL meaning (comments, case, dollar-quoting, invisible Unicode, parentheses)
   and asserts that none of them ever becomes an allowed statement.
-- `tests/acceptance.sh` — an end-to-end suite that starts its own PostgreSQL and checks 465
+- `tests/acceptance.sh` — an end-to-end suite that starts its own PostgreSQL and checks 499
   behaviours: every write-bypass reported against the deprecated server (including the
   `COMMIT`/`END` injection), truthful results, schema introspection, protocol conformance,
   configuration mistakes failing loudly, audit tamper detection, fair use under load, and
@@ -815,7 +815,20 @@ defeated in review and are therefore described as depth rather than as boundarie
   `REVOKE` followed by a `GRANT` of the columns that stay — a bare `REVOKE SELECT (password) ON staff`
   is silently a no-op while the role holds SELECT on the whole table. With column-level grants
   PostgreSQL then refuses `SELECT *` on that table, so callers name columns instead; `describe_table`
-  lists them and marks the redacted one.
+  lists the columns the role can read and leaves the revoked one out. A generated column computed
+  from a redacted column (`ssn_last4 AS (right(ssn, 4))`) is found through `pg_depend` and redacted
+  too, and the check above covers it. So is a view or materialized view whose definition reads a
+  redacted column (it runs with its owner's privileges): queries naming it are refused, and the
+  check requires the role not to be able to SELECT from it, unless it is `security_invoker`.
+  At start-up and on each posture re-check, `MCP_REDACT_REQUIRE_REVOKE=1` confirms the role holds no
+  SELECT on any listed column, on a generated column computed from one, or on any view or
+  materialized view that reads one (by column or whole row) and is not `security_invoker`. It does
+  not cover code that runs with someone else's privileges where PostgreSQL records no column
+  dependency: `SECURITY DEFINER` functions, foreign tables and other server-side credentials, and
+  copies of the data under other names. Objects created between re-checks are covered from the next
+  re-check and served until then. "Verified" means the listed privileges were absent when checked. In strict mode the
+  start-up log also lists the `SECURITY DEFINER` functions (outside `pg_catalog`) the role can
+  execute and the foreign tables it can read, so they can be revoked where not needed.
 - **Prompt-injection aware:** row data is returned inside a `trusted="false"` provenance block with delimiters escaped, so a malicious cell can't hijack the agent.
 - **It generates the role you should be running as:** `--print-setup-sql` writes the DDL for a role
   that inherits nothing, bypasses nothing, creates nothing, reads only the relations you name, and —
@@ -937,9 +950,9 @@ Reproduce it with `tests/soak.sh` rather than believing the paragraph.
 | `MCP_RATE_BURST` | burst allowance for that limit (default `MCP_RATE_RPM / 4`, min 5) |
 | `MCP_MAX_CONNECTIONS` | TCP connections held open at once over HTTP (default 1024); past it, new ones wait in the kernel backlog and a warning goes to stderr once a minute |
 | `MCP_MAX_CONNECTIONS_PER_IP` | TCP connections from one peer address (default the larger of 8 and `MCP_MAX_CONNECTIONS`/8; with `MCP_TRUST_PROXY=1`, `MCP_MAX_CONNECTIONS`, since every connection then comes from the proxy). The peer is the TCP address, never `X-Forwarded-For`. A new connection past the cap closes that address's longest-idle connection, or is itself closed if all of them are mid-request |
-| `MCP_CONN_TIMEOUT_SECS` | seconds a started request has to produce its first response byte, and seconds a response may make no progress because the client is not reading, before the connection is closed (default 120). A connection waiting for its next request is closed after 15 s (or this value, if smaller), and none lives longer than ten times this value. Over HTTP it must exceed `MCP_STATEMENT_TIMEOUT` by more than 10 s, or the server refuses to start. These bound slow and idle connections from one address; many addresses can still fill `MCP_MAX_CONNECTIONS`, so put a reverse proxy in front of a public listener |
+| `MCP_CONN_TIMEOUT_SECS` | seconds a started request has to produce its first response byte, and seconds a response may make no progress because the client is not reading, before the connection is closed (default 120). A connection waiting for its next request is closed after 15 s (or this value, if smaller), and none takes a new request after ten times this value: a request already started then finishes (within this value), its response says `Connection: close`, and the connection closes after it. Over HTTP it must exceed `MCP_STATEMENT_TIMEOUT` by more than 10 s, or the server refuses to start. These bound slow and idle connections from one address; many addresses can still fill `MCP_MAX_CONNECTIONS`, so put a reverse proxy in front of a public listener |
 | `MCP_METRICS_TOKEN` | token required on `/metrics`. Without it, `/metrics` follows whatever the server itself requires: open when the server has no authentication, the bearer token when one is set, and closed when OAuth is configured (a JWT is the wrong shape for a scraper — set this instead) |
-| `MCP_REDACT_REQUIRE_REVOKE` | `1` to refuse to serve while the database still lets the role read a redacted column — turns the setting above from advisory into a guarantee |
+| `MCP_REDACT_REQUIRE_REVOKE` | `1` to refuse to serve while the database still lets the role read a redacted column, a generated column computed from one, or a view over one. Checked at start-up and on every posture re-check, so it requires `MCP_POSTURE_RECHECK_SECS` above 0 (the server refuses to start otherwise); an object created between two re-checks is covered from the next one |
 | `MCP_STRUCTURED_CONTENT` | `1` to also return MCP `structuredContent`; off by default because a client that ignores it pays for every result twice. The provenance marker travels inside the object, but the delimiter escaping that protects the text block does not apply — a client that pastes structured output straight into a prompt loses that layer |
 | `MCP_RESERVED_AUTH_SLOTS` | database slots kept for authenticated traffic so an anonymous flood cannot take the pool (default: a quarter) |
 | `MCP_PUBLIC_URL` | this server's public base URL, used in the OAuth discovery metadata |

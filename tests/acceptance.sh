@@ -1704,6 +1704,111 @@ case "$c" in *'"result"'*protocolVersion*) ok "the same over HTTP: initialize pa
 docker exec acc_pg psql -U postgres -qc "CREATE ROLE acc_rv LOGIN PASSWORD 'rv'; GRANT CONNECT ON DATABASE postgres TO acc_rv; GRANT USAGE ON SCHEMA public TO acc_rv; GRANT SELECT (id, name) ON customers TO acc_rv;" >/dev/null
 r=$( (echo "$INIT"; sleep 4; echo "$QCALL"; sleep 2) | env DATABASE_URL="postgres://acc_rv:rv@127.0.0.1:$PGPORT_ACC/postgres" MCP_REDACT_COLUMNS=email MCP_REDACT_REQUIRE_REVOKE=1 timeout 12 "$BIN" --stdio 2>/dev/null)
 case "$r" in *'"id":1'*'"result"'*) case "$(echo "$r" | grep '"id":2')" in *'"result"'*) ok "a revoked column over stdio: initialize at once, queries after the check";; *) no "query refused after verification (stdio)" "$r";; esac;; *) no "initialize refused (stdio, revoked role)" "$r";; esac
+# 0.1.15: describe_table checked the TABLE privilege, so the column grant above (what
+# --print-setup-sql writes for a redacted column) made the table "not found or not visible".
+start DATABASE_URL="postgres://acc_rv:rv@127.0.0.1:$PGPORT_ACC/postgres" MCP_REDACT_COLUMNS=email MCP_RATE_RPM=0
+r=$(tool describe_table '{"schema":"public","table":"customers"}' | body)
+case "$r" in *'"column_name":"id"'*'"column_name":"name"'*) ok "describe_table works for a role with column-level SELECT";; *) no "describe_table refused a column-grant role" "$r";; esac
+case "$r" in *email*) no "describe_table showed a column the role cannot read" "$r";; *) ok "and lists only the columns the role can read";; esac
+r=$(tool describe_table '{"schema":"public","table":"orders"}' | body)
+case "$r" in *"not found or not visible"*) ok "a table with no readable column is still not visible";; *) no "describe_table showed a table the role cannot read" "$r";; esac
+# Listing agrees with describing: a table granted column by column is listed, one with no grant is not.
+r=$(tool list_tables '{"schema":"public"}' | body)
+case "$r" in *'"customers"'*) case "$r" in *'"orders"'*) no "list_tables showed a table the role cannot read" "$r";; *) ok "list_tables lists a column-grant table and nothing the role cannot read";; esac;;
+             *) no "list_tables hid a column-grant table" "$r";; esac
+stop
+# A generated column's expression names the columns it is computed from. Under a column grant that
+# leaves them out, describe_table showed `(salary * (2)::numeric)` and `"right"(ssn, 4)`.
+docker exec acc_pg psql -U postgres -qc "CREATE TABLE emp(id int primary key, name text, salary numeric, ssn text, bonus numeric GENERATED ALWAYS AS (salary*2) STORED, ssn_last4 text GENERATED ALWAYS AS (right(ssn,4)) STORED, name_up text GENERATED ALWAYS AS (upper(name)) STORED); CREATE ROLE acc_genc LOGIN PASSWORD 'g'; GRANT CONNECT ON DATABASE postgres TO acc_genc; GRANT USAGE ON SCHEMA public TO acc_genc; GRANT SELECT (id, name, bonus, ssn_last4, name_up) ON emp TO acc_genc;" >/dev/null
+for redact in "" "MCP_REDACT_COLUMNS=ssn"; do
+  start DATABASE_URL="postgres://acc_genc:g@127.0.0.1:$PGPORT_ACC/postgres" MCP_RATE_RPM=0 $redact
+  r=$(tool describe_table '{"schema":"public","table":"emp"}' | body)
+  case "$r" in *'"column_name":"bonus"'*'"column_name":"ssn_last4"'*) case "$r" in *salary*|*ssn\"*|*'(ssn'*) no "a generated column's expression named a column the role cannot read (${redact:-no redaction})" "$r";; *) ok "generated columns hide expressions over unreadable columns (${redact:-no redaction})";; esac;;
+               *) no "generated columns missing from describe_table (${redact:-no redaction})" "$r";; esac
+  case "$r" in *'"column_default":"upper(name)"'*'"is_generated":true'*) ok "and show the expression when every column in it is readable (${redact:-no redaction})";; *) no "a readable generated expression was hidden (${redact:-no redaction})" "$r";; esac
+  stop
+done
+# 0.1.15: a generated column computed from a redacted column carried its values under another name.
+# Through 0.1.14, with MCP_REDACT_COLUMNS=ssn, `ssn_last4` returned the last four digits, `ssn_copy`
+# the whole number, and MCP_REDACT_REQUIRE_REVOKE=1 called a role that could read them safe.
+docker exec acc_pg psql -U postgres -qc "ALTER TABLE emp ADD COLUMN ssn_copy text GENERATED ALWAYS AS (ssn) STORED; INSERT INTO emp(id, name, salary, ssn) VALUES (1, 'ada', 10, '123-45-6789'); CREATE TABLE badge(id int, ssn_last4 text); INSERT INTO badge VALUES (1, '6789'); CREATE TABLE badge_tail(ssn_last4 text, tail text GENERATED ALWAYS AS (right(ssn_last4, 2)) STORED);" >/dev/null
+start DATABASE_URL="$URL" MCP_REDACT_COLUMNS=ssn MCP_RATE_RPM=0
+for sql in "SELECT ssn_last4 FROM emp" "SELECT ssn_copy FROM emp" "SELECT id FROM emp WHERE ssn_last4 = '6789'" \
+           "SELECT emp.id FROM emp JOIN badge USING (ssn_last4)"; do
+  r=$(tool query "{\"sql\":\"$sql\"}" | body)
+  case "$r" in ERROR:*) ok "derived from a redacted column, refused: $sql";; *) no "A COLUMN DERIVED FROM A REDACTED ONE WAS READ" "$sql -> $r";; esac
+done
+r=$(tool describe_table '{"schema":"public","table":"emp"}' | body)
+echo "$r" | python3 -c '
+import json,sys
+rows={r["column_name"]:r for r in json.load(sys.stdin)["rows"]}
+sys.exit(0 if all(rows[c].get("redacted") for c in ("ssn","ssn_last4","ssn_copy")) and not rows["name_up"].get("redacted") else 1)' 2>/dev/null \
+  && ok "describe_table marks the derived columns redacted, and only those" || no "describe_table does not mark derived columns" "$r"
+grep -q 'public.emp.ssn_last4 in database .* computed from a redacted column' /tmp/acc_$PORT.log \
+  && ok "start-up names each derived column" || no "no start-up note for derived columns" "$(tail -c 300 /tmp/acc_$PORT.log)"
+r=$(tool query '{"sql":"SELECT tail FROM badge_tail"}' | body)
+case "$r" in ERROR:*) ok "derivation is followed transitively (a column computed from a derived one)";; *) no "a column computed from a derived column was readable" "$r";; esac
+stop
+# The privilege check covers them: acc_genc reads ssn_last4 but not ssn, which 0.1.14 reported as safe.
+start DATABASE_URL="postgres://acc_genc:g@127.0.0.1:$PGPORT_ACC/postgres" MCP_REDACT_COLUMNS=ssn MCP_REDACT_REQUIRE_REVOKE=1 MCP_RATE_RPM=0
+sleep 3
+if ! kill -0 "$SRV" 2>/dev/null && grep -q 'exposes: ssn_last4' /tmp/acc_$PORT.log; then
+  ok "MCP_REDACT_REQUIRE_REVOKE refuses a role that can read a derived column"
+else no "strict redaction served a role that can read a derived column" "$(tail -c 300 /tmp/acc_$PORT.log)"; fi
+stop
+# 0.1.15: a view runs with its owner's privileges, so through 0.1.14 `SELECT s FROM v` (s = ssn)
+# returned every value, under MCP_REDACT_REQUIRE_REVOKE=1 too.
+# security_invoker views exist from PostgreSQL 15; on 13 and 14 the case is skipped, not failed.
+if [ "$(docker exec acc_pg psql -U postgres -tAc 'SHOW server_version_num')" -ge 150000 ]; then
+  INV_CREATE="CREATE VIEW acc_v_inv WITH (security_invoker = true) AS SELECT id, ssn AS s FROM emp;"; INV_G1=", acc_v_inv"; INV_G2="acc_v_inv, "
+else INV_CREATE=""; INV_G1=""; INV_G2=""; fi
+docker exec acc_pg psql -U postgres -qc "CREATE VIEW acc_v_ren AS SELECT id, ssn AS s FROM emp; CREATE VIEW acc_v_where AS SELECT id FROM emp WHERE ssn LIKE '123%'; CREATE VIEW acc_v_vv AS SELECT s FROM acc_v_ren; CREATE MATERIALIZED VIEW acc_m_ren AS SELECT id, ssn AS s FROM emp; $INV_CREATE CREATE VIEW acc_v_safe AS SELECT id, name FROM emp; CREATE VIEW acc_v_wr1 AS SELECT e::text AS t FROM emp e WHERE id > 0; CREATE VIEW acc_v_wr2 AS SELECT id, (SELECT x::text FROM emp x WHERE x.id = c.id) AS t FROM customers c; CREATE VIEW acc_v_json AS SELECT e.id, to_jsonb(e) AS j FROM emp e; CREATE VIEW acc_v_count AS SELECT count(*) AS n FROM emp; CREATE FUNCTION acc_secdef(i int) RETURNS text LANGUAGE sql STABLE SECURITY DEFINER AS 'SELECT ssn FROM emp WHERE id = i'; CREATE ROLE acc_viewr LOGIN PASSWORD 'v'; GRANT CONNECT ON DATABASE postgres TO acc_viewr; GRANT USAGE ON SCHEMA public TO acc_viewr; GRANT SELECT (id, name) ON emp TO acc_viewr; GRANT SELECT ON acc_v_ren, acc_v_where, acc_v_vv, acc_m_ren$INV_G1, acc_v_safe, acc_v_wr1, acc_v_wr2, acc_v_json, acc_v_count TO acc_viewr; CREATE ROLE acc_viewi LOGIN PASSWORD 'v'; GRANT CONNECT ON DATABASE postgres TO acc_viewi; GRANT USAGE ON SCHEMA public TO acc_viewi; GRANT SELECT (id, name) ON emp TO acc_viewi; GRANT SELECT ON ${INV_G2}acc_v_safe TO acc_viewi;" >/dev/null
+start DATABASE_URL="$URL" MCP_REDACT_COLUMNS=ssn MCP_RATE_RPM=0
+# Whole rows: once a view also names a column of the table, PostgreSQL records only that column, so
+# `e::text`, `to_jsonb(e)` and a whole-row subquery were missed (0.1.15 review).
+for sql in "SELECT s FROM acc_v_ren" "SELECT id FROM acc_v_where" "SELECT s FROM acc_v_vv" "SELECT s FROM acc_m_ren" \
+           "SELECT t FROM acc_v_wr1" "SELECT t FROM acc_v_wr2" "SELECT j FROM acc_v_json" \
+           "SELECT * FROM (TABLE acc_v_ren) s" "WITH c AS (TABLE acc_v_ren) SELECT * FROM c" "SELECT EXISTS (TABLE acc_v_where)"; do
+  r=$(tool query "{\"sql\":\"$sql\"}" | body)
+  case "$r" in ERROR:*public.emp.ssn*) ok "a view over a redacted column is refused: $sql";; *) no "A VIEW OVER A REDACTED COLUMN WAS READ" "$sql -> $r";; esac
+done
+r=$(tool query '{"sql":"SELECT id, name FROM acc_v_safe"}' | body)
+case "$r" in *'"name":"ada"'*) ok "a view that does not read a redacted column still works";; *) no "a harmless view was refused" "$r";; esac
+r=$(tool query '{"sql":"SELECT n FROM acc_v_count"}' | body)
+case "$r" in *'"n":'*) ok "a view that names no column (count(*)) is not refused";; *) no "a count(*) view was refused" "$r";; esac
+r=$(tool list_tables '{"schema":"public"}' | body)
+echo "$r" | python3 -c '
+import json,sys
+rows={r["table_name"]:r for r in json.load(sys.stdin)["rows"]}
+sys.exit(0 if rows["acc_v_ren"].get("redacted") and rows["acc_m_ren"].get("redacted") and not rows["acc_v_safe"].get("redacted") else 1)' 2>/dev/null \
+  && ok "list_tables marks the views that read a redacted column" || no "list_tables does not mark dependent views" "$(printf '%s' "$r" | head -c 300)"
+r=$(tool describe_table '{"schema":"public","table":"acc_v_vv"}' | body)
+case "$r" in *'"redactedView"'*public.emp.ssn*) ok "describe_table says a view of such a view is refused";; *) no "describe_table does not mark a dependent view" "$r";; esac
+stop
+start DATABASE_URL="postgres://acc_viewr:v@127.0.0.1:$PGPORT_ACC/postgres" MCP_REDACT_COLUMNS=ssn MCP_REDACT_REQUIRE_REVOKE=1 MCP_RATE_RPM=0
+sleep 3
+if ! kill -0 "$SRV" 2>/dev/null && grep -q 'REVOKE SELECT ON public.acc_v_ren FROM acc_viewr' /tmp/acc_$PORT.log \
+   && grep -q 'REVOKE SELECT ON public.acc_m_ren FROM acc_viewr' /tmp/acc_$PORT.log \
+   && grep -q 'REVOKE SELECT ON public.acc_v_vv FROM acc_viewr' /tmp/acc_$PORT.log \
+   && grep -q 'REVOKE SELECT ON public.acc_v_wr1 FROM acc_viewr' /tmp/acc_$PORT.log \
+   && grep -q 'REVOKE SELECT ON public.acc_v_json FROM acc_viewr' /tmp/acc_$PORT.log \
+   && ! grep -q 'acc_v_count FROM' /tmp/acc_$PORT.log \
+   && ! grep -q 'acc_v_inv FROM' /tmp/acc_$PORT.log; then
+  ok "MCP_REDACT_REQUIRE_REVOKE refuses a role that can read a dependent view, with the REVOKE for each"
+else no "strict redaction served a role that can read a view over a redacted column" "$(tail -c 400 /tmp/acc_$PORT.log)"; fi
+stop
+# Discovery runs at start-up and on each posture re-check, so strict mode without the re-check
+# would miss a view created later: refused at start.
+out=$(env DATABASE_URL="$URL" MCP_REDACT_COLUMNS=ssn MCP_REDACT_REQUIRE_REVOKE=1 MCP_POSTURE_RECHECK_SECS=0 MCP_ADDR=127.0.0.1:$PORT timeout 10 "$BIN" 2>&1); rc=$?
+case "$rc:$out" in 2:*"needs the posture re-check"*) ok "strict redaction with the re-check off refuses to start";; *) no "strict redaction started with MCP_POSTURE_RECHECK_SECS=0" "rc=$rc $(printf '%s' "$out" | tail -c 200)";; esac
+start DATABASE_URL="postgres://acc_viewi:v@127.0.0.1:$PGPORT_ACC/postgres" MCP_REDACT_COLUMNS=ssn MCP_REDACT_REQUIRE_REVOKE=1 MCP_RATE_RPM=0
+r=$(tool query '{"sql":"SELECT id, name FROM acc_v_safe"}' | body)
+case "$r" in *'"name":"ada"'*) ok "a security_invoker view is not an exposure: the strict check passes and serves";; *) no "strict redaction refused a role whose only view over the column is security_invoker" "$r $(tail -c 200 /tmp/acc_$PORT.log)";; esac
+# What the check cannot see is said, not hidden: a SECURITY DEFINER function reads with its owner's
+# privileges and records no column dependency.
+grep -q 'does not cover SECURITY DEFINER functions the role can execute.*acc_secdef' /tmp/acc_$PORT.log \
+  && ok "strict mode warns about SECURITY DEFINER functions the role can execute" || no "no warning about SECURITY DEFINER functions" "$(grep -v AUDIT /tmp/acc_$PORT.log | tail -c 400)"
+stop
 # G4: a connection that starts a request and never finishes it is closed
 start DATABASE_URL="$URL" MCP_CONN_TIMEOUT_SECS=3 MCP_STATEMENT_TIMEOUT=0
 python3 - "$PORT" <<'PY4' && ok "a stalled connection is closed after MCP_CONN_TIMEOUT_SECS" || no "a stalled connection was left open" ""

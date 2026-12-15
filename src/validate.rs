@@ -184,6 +184,17 @@ pub fn validate_readonly(sql: &str) -> Result<(), ValidationError> {
     if let Some(c) = scanner.redacted {
         return Err(ValidationError::Redacted(c));
     }
+    // A view runs with its owner's privileges, so a view over a redacted column hands the value out
+    // under another name (`SELECT s FROM v` where `s` is `ssn`), or answers a WHERE about it. Refused
+    // whole, whatever the query selects from it; `security_invoker` views included, which is simpler
+    // than proving the role's own privileges would stop it.
+    if let Some(v) = names_derived_view(&ast) {
+        return Err(ValidationError::RedactionEvasion(format!(
+            "the {} reads the redacted column {}, so querying it would carry that value out under \
+             another name",
+            v.place, v.source
+        )));
+    }
     if let Some(e) = scanner.evasion {
         return Err(ValidationError::RedactionEvasion(e));
     }
@@ -1570,6 +1581,14 @@ const EXTENSION_WRITE_FUNCS: &[&str] = &[
 /// uninformative plan is a refusal, not a pass.
 /// Returns `(schema, relation)` pairs, with an empty schema when the name was not qualified.
 pub fn relations_named(sql: &str) -> Vec<(String, String)> {
+    let Ok(ast) = parse(sql) else {
+        return Vec::new();
+    };
+    relations_in(&ast)
+}
+
+/// [`relations_named`] over a statement already parsed.
+fn relations_in(ast: &[Statement]) -> Vec<(String, String)> {
     struct Collector(Vec<(String, String)>);
     impl Visitor for Collector {
         type Break = ();
@@ -1594,15 +1613,48 @@ pub fn relations_named(sql: &str) -> Vec<(String, String)> {
             }
             ControlFlow::Continue(())
         }
+        /// `TABLE v` names `v` without a table factor (0.1.15 review: `(TABLE v)` in a subquery,
+        /// CTE or `EXISTS` skipped the view refusal), so query bodies are read too.
+        fn pre_visit_query(&mut self, q: &Query) -> ControlFlow<()> {
+            fn bodies(se: &SetExpr, out: &mut Vec<(String, String)>) {
+                match se {
+                    SetExpr::Table(t) => {
+                        if let Some(name) = &t.table_name {
+                            out.push((
+                                t.schema_name
+                                    .as_ref()
+                                    .map(|s| s.value.to_lowercase())
+                                    .unwrap_or_default(),
+                                name.value.to_lowercase(),
+                            ));
+                        }
+                    }
+                    SetExpr::SetOperation { left, right, .. } => {
+                        bodies(left, out);
+                        bodies(right, out);
+                    }
+                    _ => {}
+                }
+            }
+            bodies(&q.body, &mut self.0);
+            ControlFlow::Continue(())
+        }
     }
-    let Ok(ast) = parse(sql) else {
-        return Vec::new();
-    };
     let mut c = Collector(Vec::new());
-    for st in &ast {
+    for st in ast {
         let _ = st.visit(&mut c);
     }
     c.0
+}
+
+/// The first relation in the statement that is a view over a redacted column, by name.
+fn names_derived_view(ast: &[Statement]) -> Option<DerivedView> {
+    if !derived_views_known() {
+        return None;
+    }
+    relations_in(ast)
+        .into_iter()
+        .find_map(|(_, rel)| derived_view(&rel))
 }
 
 /// The size a constant expression will have after PostgreSQL folds it.
@@ -4656,9 +4708,99 @@ impl Visitor for RowRefCollector {
     }
 }
 
-/// The configured column names, for a check that asks the database rather than the parser.
+/// The configured column names plus the generated columns derived from them, for a check that asks
+/// the database rather than the parser.
 pub(crate) fn redacted_column_list() -> Vec<String> {
-    redacted_names().to_vec()
+    let mut v = redacted_names().to_vec();
+    for d in derived_names() {
+        if !v.contains(&d) {
+            v.push(d);
+        }
+    }
+    v
+}
+
+/// Generated columns computed from a redacted column (`ssn_last4 GENERATED ALWAYS AS
+/// (right(ssn, 4))`, `ssn_copy AS (ssn)`). Their values ARE the redacted values, or a part of them,
+/// under a name the operator never listed, so they are redacted too: by name, like everything else
+/// here, which means a column of the same name in another table is redacted as well. Filled from the
+/// database by `startup::resolve_derived_redaction`; data is not served until it has been filled
+/// once (`startup::ensure_derived_redaction`).
+static DERIVED: Lazy<std::sync::RwLock<Vec<String>>> =
+    Lazy::new(|| std::sync::RwLock::new(Vec::new()));
+
+pub(crate) fn derived_names() -> Vec<String> {
+    DERIVED.read().unwrap_or_else(|p| p.into_inner()).clone()
+}
+
+/// A view or materialized view whose definition reads a redacted column (see
+/// `startup::VIEWS_SQL`). A query naming it is refused: by relation name, in every schema, like
+/// column redaction.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct DerivedView {
+    /// lower-cased relation name, what the validator matches
+    pub(crate) relname: String,
+    /// "view public.emp_v in database postgres", for messages
+    pub(crate) place: String,
+    /// "public.emp.ssn", the redacted column it reads
+    pub(crate) source: String,
+}
+
+static DERIVED_VIEWS: Lazy<std::sync::RwLock<Vec<DerivedView>>> =
+    Lazy::new(|| std::sync::RwLock::new(Vec::new()));
+
+/// Adds views to the set (it never shrinks); returns the ones not seen before.
+pub(crate) fn set_derived_views(views: Vec<DerivedView>) -> Vec<DerivedView> {
+    let mut cur = DERIVED_VIEWS.write().unwrap_or_else(|p| p.into_inner());
+    let mut added = Vec::new();
+    for v in views {
+        if !cur.iter().any(|c| c.place == v.place) {
+            cur.push(v.clone());
+            added.push(v);
+        }
+    }
+    added
+}
+
+pub(crate) fn derived_view(relname: &str) -> Option<DerivedView> {
+    let n = relname.to_lowercase();
+    DERIVED_VIEWS
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .iter()
+        .find(|v| v.relname == n)
+        .cloned()
+}
+
+pub(crate) fn derived_views_count() -> usize {
+    DERIVED_VIEWS
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .len()
+}
+
+fn derived_views_known() -> bool {
+    !DERIVED_VIEWS
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .is_empty()
+}
+
+/// Replaces the derived set; returns the names that were not in it before.
+pub(crate) fn set_derived_names(names: Vec<String>) -> Vec<String> {
+    let mut names: Vec<String> = names.into_iter().map(|n| n.to_lowercase()).collect();
+    names.sort();
+    names.dedup();
+    let mut cur = DERIVED.write().unwrap_or_else(|p| p.into_inner());
+    let added = names.iter().filter(|n| !cur.contains(n)).cloned().collect();
+    // Never shrinks while running: a column dropped and re-created between two refreshes must not
+    // open a window, and an over-wide list only refuses more.
+    for n in names {
+        if !cur.contains(&n) {
+            cur.push(n);
+        }
+    }
+    added
 }
 
 pub(crate) fn redaction_configured() -> bool {
@@ -4773,15 +4915,17 @@ fn unescape_sql_literal(s: &str) -> String {
 
 /// A redacted column name appearing anywhere inside a string literal. Substring, not equality:
 /// `'{password}'` and `'$.password'` are how JSON path and array-path syntax name a key.
-fn redacted_name_inside(lit: &str) -> Option<&'static str> {
-    redacted_names()
-        .iter()
+fn redacted_name_inside(lit: &str) -> Option<String> {
+    if let Some(n) = redacted_names().iter().find(|n| lit.contains(n.as_str())) {
+        return Some(n.clone());
+    }
+    derived_names()
+        .into_iter()
         .find(|n| lit.contains(n.as_str()))
-        .map(|n| n.as_str())
 }
 
 fn is_redacted(name: &str) -> bool {
-    redacted_names().iter().any(|p| p == name)
+    redacted_names().iter().any(|p| p == name) || derived_names().iter().any(|p| p == name)
 }
 
 /// Operator escape hatch: `MCP_ALLOW_FUNCTIONS=name1,name2`. A deliberate human decision that a given
@@ -6199,6 +6343,81 @@ mod join_oracle_tests {
             .evasion
             .or(scanner.hit)
             .filter(|m| m.contains(redacted) || m.contains("NATURAL"))
+    }
+
+    /// 0.1.15: a generated column computed from a redacted one is refused like the redacted column
+    /// itself — in the projection, as a WHERE oracle, in a JOIN USING, and named in a literal. The
+    /// names are unique to this test, because the derived set is process-wide.
+    #[test]
+    fn a_column_derived_from_a_redacted_one_is_refused_everywhere_the_original_is() {
+        set_derived_names(vec!["zz_ssn_last4_ut".into(), "ZZ_SSN_COPY_UT".into()]);
+        assert!(
+            derived_names().contains(&"zz_ssn_copy_ut".to_string()),
+            "lower-cased"
+        );
+        let refused = |sql: &str| {
+            let ast = Parser::parse_sql(&PostgreSqlDialect {}, sql).expect("parses");
+            let mut scanner = SecurityScanner {
+                hit: None,
+                redacted: None,
+                redaction_on: true,
+                row_refs: std::collections::HashSet::new(),
+                evasion: None,
+                oversized: None,
+                folded: FoldedTotal::default(),
+                body_selects: Vec::new(),
+            };
+            let _ = ast[0].visit(&mut scanner);
+            scanner.redacted.or(scanner.evasion).or(scanner.hit)
+        };
+        for sql in [
+            "SELECT zz_ssn_last4_ut FROM emp",
+            "SELECT e.ZZ_SSN_COPY_UT FROM emp e",
+            "SELECT id FROM emp WHERE zz_ssn_last4_ut = '6789'",
+            "SELECT emp.id FROM emp JOIN badge USING (zz_ssn_last4_ut)",
+            "SELECT to_jsonb(e) -> 'zz_ssn_copy_ut' FROM emp e",
+        ] {
+            assert!(refused(sql).is_some(), "accepted: {sql}");
+        }
+        assert!(refused("SELECT id, name FROM emp").is_none());
+        // Never shrinks: a refresh that no longer sees a column keeps refusing it.
+        assert!(set_derived_names(vec![]).is_empty());
+        assert!(is_redacted("zz_ssn_last4_ut"));
+        assert!(redacted_column_list().contains(&"zz_ssn_last4_ut".to_string()));
+    }
+
+    /// 0.1.15: a view over a redacted column is refused whole, wherever the statement names it, in
+    /// any schema and whatever it selects from it. Unique names: the set is process-wide.
+    #[test]
+    fn a_view_over_a_redacted_column_is_refused_wherever_it_is_named() {
+        set_derived_views(vec![DerivedView {
+            relname: "zz_emp_v_ut".into(),
+            place: "view public.zz_emp_v_ut in database ut".into(),
+            source: "public.emp.ssn".into(),
+        }]);
+        for sql in [
+            "SELECT s FROM zz_emp_v_ut",
+            "SELECT id FROM Public.ZZ_EMP_V_UT",
+            "SELECT count(*) FROM other.zz_emp_v_ut WHERE s LIKE '123%'",
+            "SELECT e.id FROM emp e JOIN zz_emp_v_ut v USING (id)",
+            "SELECT id FROM emp WHERE id IN (SELECT id FROM zz_emp_v_ut)",
+            "WITH x AS (SELECT * FROM zz_emp_v_ut) SELECT 1 FROM x",
+            // `TABLE v` names the view without a table factor (0.1.15 review)
+            "SELECT * FROM (TABLE zz_emp_v_ut) s",
+            "WITH c AS (TABLE zz_emp_v_ut) SELECT * FROM c",
+            "SELECT EXISTS (TABLE zz_emp_v_ut)",
+            "SELECT 1 UNION ALL TABLE public.zz_emp_v_ut",
+        ] {
+            let e = validate_readonly(sql).expect_err(sql).to_string();
+            assert!(
+                e.contains("zz_emp_v_ut") && e.contains("public.emp.ssn"),
+                "{e}"
+            );
+        }
+        assert!(validate_readonly("SELECT id FROM zz_emp_v_ut_other").is_ok());
+        // never shrinks
+        assert!(set_derived_views(vec![]).is_empty());
+        assert!(derived_view("ZZ_EMP_V_UT").is_some());
     }
 
     /// Existence oracle through a cast: `'secret.salaries'::regclass` resolves a name in the

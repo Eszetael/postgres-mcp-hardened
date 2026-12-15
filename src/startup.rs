@@ -20,7 +20,8 @@ use crate::*;
 /// positional alias list. Enumerating shapes is a race the SQL language wins. So the server stops
 /// asserting and goes and looks: for every configured database it reports which tables still let the
 /// connected role read a redacted column, with the statement that fixes it. `MCP_REDACT_REQUIRE_REVOKE=1`
-/// turns that report into a refusal to run — which is the only way this setting becomes a guarantee.
+/// turns that report into a refusal to run. What it establishes, and what it does not (SECURITY
+/// DEFINER functions, foreign tables, copies under other names), is stated in SECURITY.md.
 ///
 /// It runs in the background: connecting at startup would trade a lazy, diagnosable first connection
 /// for a server that will not start when the database is briefly unavailable.
@@ -150,12 +151,32 @@ pub(crate) fn spawn_redaction_verification() {
     std::thread::spawn(move || {
         let mut told = false;
         loop {
+            // Derived columns first: the privilege check below must cover them, or a role that
+            // can read `ssn_last4` but not `ssn` is reported as safe.
+            if let Err(e) = resolve_derived_redaction() {
+                if !told {
+                    told = true;
+                    eprintln!(
+                        "MCP_REDACT_COLUMNS: could NOT ask the database for generated columns computed \
+                         from a redacted column ({e}); no data is served until it can. Retrying."
+                    );
+                }
+                std::thread::sleep(std::time::Duration::from_secs(5));
+                continue;
+            }
             match verify_redaction_once() {
                 Verdict::Verified => {
                     eprintln!(
-                        "MCP_REDACT_COLUMNS: verified against the database — the connected role cannot read \
-                         those columns anywhere. Redaction is enforced by PostgreSQL, not only by this server."
+                        "MCP_REDACT_COLUMNS: verified against the database: the role holds no SELECT on \
+                         the listed columns, on generated columns computed from them, or on views over \
+                         them that are not security_invoker (checked now{}). Not covered: SECURITY \
+                         DEFINER functions, foreign tables and other server-side credentials, and \
+                         copies of the data under other names.",
+                        if strict { " and on each posture re-check" } else { "" }
                     );
+                    if strict {
+                        warn_uncovered_paths();
+                    }
                     REDACTION_PENDING.store(false, std::sync::atomic::Ordering::SeqCst);
                     return;
                 }
@@ -190,7 +211,7 @@ pub(crate) fn spawn_redaction_verification() {
                     }
                     eprintln!(
                         "  -- note: with column-level grants PostgreSQL refuses `SELECT *` on that table, so \
-                         callers must name columns; describe_table lists them and marks the redacted one."
+                         callers must name columns; describe_table lists the ones the role can read."
                     );
                     eprintln!(
                         "(set MCP_REDACT_REQUIRE_REVOKE=1 to make this fatal instead of advisory)"
@@ -200,6 +221,355 @@ pub(crate) fn spawn_redaction_verification() {
             }
         }
     });
+}
+
+/// Generated columns whose expression depends on a redacted column, in every configured database.
+///
+/// Found in the 0.1.15 review: with `MCP_REDACT_COLUMNS=ssn`, a column `ssn_last4 GENERATED ALWAYS
+/// AS (right(ssn, 4))` returned the last four digits, `ssn_copy AS (ssn)` the whole value, and
+/// `WHERE ssn_last4 = '6789'` answered as an oracle — and `MCP_REDACT_REQUIRE_REVOKE=1` reported the
+/// role as safe, because it could not read a column named `ssn`. The dependency is PostgreSQL's own
+/// record (`pg_depend`, same table), followed transitively so a chain is covered on a version that
+/// allows one (PostgreSQL 17 refuses a generated column over another generated column).
+pub(crate) const DERIVED_SQL: &str = "\
+    WITH RECURSIVE dep AS ( \
+        SELECT ad.adrelid AS rel, ad.adnum AS col, d.refobjsubid AS src \
+        FROM pg_attrdef ad \
+        JOIN pg_attribute a ON a.attrelid = ad.adrelid AND a.attnum = ad.adnum AND a.attgenerated <> '' \
+        JOIN pg_depend d ON d.classid = 'pg_attrdef'::regclass AND d.objid = ad.oid \
+             AND d.refclassid = 'pg_class'::regclass AND d.refobjid = ad.adrelid \
+             AND d.refobjsubid > 0 AND d.refobjsubid <> ad.adnum \
+        UNION \
+        SELECT d.objid, d.objsubid::int2, d.refobjsubid \
+        FROM pg_depend d \
+        JOIN pg_attribute a ON a.attrelid = d.objid AND a.attnum = d.objsubid AND a.attgenerated <> '' \
+        WHERE d.classid = 'pg_class'::regclass AND d.refclassid = 'pg_class'::regclass \
+          AND d.refobjid = d.objid AND d.objsubid > 0 AND d.refobjsubid > 0 \
+          AND d.refobjsubid <> d.objsubid \
+    ), tainted AS ( \
+        SELECT dp.rel, dp.col FROM dep dp \
+        JOIN pg_attribute s ON s.attrelid = dp.rel AND s.attnum = dp.src \
+        WHERE lower(s.attname) = ANY($1) \
+        UNION \
+        SELECT dp.rel, dp.col FROM dep dp JOIN tainted t ON t.rel = dp.rel AND t.col = dp.src \
+    ) \
+    SELECT DISTINCT n.nspname AS schema, c.relname AS rel, a.attname AS col \
+    FROM tainted t JOIN pg_class c ON c.oid = t.rel \
+    JOIN pg_namespace n ON n.oid = c.relnamespace \
+    JOIN pg_attribute a ON a.attrelid = t.rel AND a.attnum = t.col \
+    ORDER BY 1, 2, 3";
+
+/// Views and materialized views whose definition reads a redacted (or derived) column, directly, as
+/// a whole row, or through another such view. The whole view counts: which output
+/// column carries the value is not recorded, and a view that only FILTERS on the column
+/// (`WHERE ssn LIKE '123%'`) answers questions about it. Through 0.1.14 `CREATE VIEW v AS SELECT ssn
+/// AS s FROM emp` returned every value as `s`, under `MCP_REDACT_REQUIRE_REVOKE=1` too, because a
+/// view runs with its owner's privileges and the check looked for a column named `ssn`.
+/// `invoker`: `security_invoker=true` (PostgreSQL 15+), where PostgreSQL checks the caller's own
+/// column privileges, so such a view is no exposure for the privilege check (the validator refuses it
+/// all the same). `readable`: the connected role can SELECT from it.
+///
+/// Whole rows: `e::text`, `to_jsonb(e)` or `(SELECT x FROM emp x ...)` carry every column, but
+/// PostgreSQL records them as a column dependency only when the view names no column of the table
+/// (`refobjsubid = 0`); once it also names `id`, only `id` is recorded (0.1.15 review, PostgreSQL 13
+/// and 17). So a view counts when it depends on a relation holding a redacted column AND its rule
+/// contains a whole-row Var (`:varattno 0`) anywhere, without mapping the Var to the relation: a
+/// whole-row reference to another table in the same view makes it count too. That over-refusal is
+/// accepted. A bare `refobjsubid = 0` is NOT enough on its own: `SELECT count(*) FROM emp` records it
+/// and reads no column.
+pub(crate) const VIEWS_SQL: &str = "\
+    WITH RECURSIVE dv AS ( \
+        SELECT r.ev_class AS view, format('%I.%I.%I', sn.nspname, sc.relname, a.attname) AS source \
+        FROM pg_rewrite r \
+        JOIN pg_depend d ON d.classid = 'pg_rewrite'::regclass AND d.objid = r.oid \
+             AND d.refclassid = 'pg_class'::regclass AND d.refobjid <> r.ev_class \
+        JOIN pg_class sc ON sc.oid = d.refobjid \
+        JOIN pg_namespace sn ON sn.oid = sc.relnamespace \
+        JOIN pg_attribute a ON a.attrelid = d.refobjid AND a.attnum > 0 AND NOT a.attisdropped \
+             AND (a.attnum = d.refobjsubid \
+                  OR r.ev_action::text LIKE '%:varattno 0 %') \
+        WHERE lower(a.attname) = ANY($1) \
+        UNION \
+        SELECT r.ev_class, dv.source \
+        FROM dv \
+        JOIN pg_depend d ON d.classid = 'pg_rewrite'::regclass \
+             AND d.refclassid = 'pg_class'::regclass AND d.refobjid = dv.view \
+        JOIN pg_rewrite r ON r.oid = d.objid AND r.ev_class <> dv.view \
+    ) \
+    SELECT DISTINCT ON (c.oid) quote_ident(current_user) AS role, \
+           quote_ident(n.nspname) AS schema, quote_ident(c.relname) AS rel, \
+           n.nspname AS nspname, c.relname AS relname, \
+           CASE c.relkind WHEN 'm' THEN 'materialized view' ELSE 'view' END AS kind, \
+           EXISTS (SELECT 1 FROM unnest(c.reloptions) o WHERE lower(o) IN \
+                   ('security_invoker=true', 'security_invoker=on', 'security_invoker=1', \
+                    'security_invoker=yes')) AS invoker, \
+           dv.source AS source, \
+           (has_table_privilege(c.oid, 'SELECT') OR has_any_column_privilege(c.oid, 'SELECT')) \
+               AS readable \
+    FROM dv JOIN pg_class c ON c.oid = dv.view \
+    JOIN pg_namespace n ON n.oid = c.relnamespace \
+    WHERE c.relkind IN ('v', 'm') \
+    ORDER BY c.oid, dv.source";
+
+/// Asks every configured database for derived columns and adds them to the redacted set. Prints one
+/// note per column the first time it is seen. `Err` when any database could not be asked: then the
+/// set is not known to be complete.
+pub(crate) fn resolve_derived_redaction() -> Result<(), String> {
+    let pats: Vec<String> = validate::redacted_column_list();
+    let mut found: Vec<(String, String)> = Vec::new();
+    let mut first_err = None;
+    for name in configured_databases() {
+        match query_catalog(DERIVED_SQL, &[&pats], Some(&name)) {
+            Ok(v) => {
+                for row in v
+                    .get("rows")
+                    .and_then(|r| r.as_array())
+                    .into_iter()
+                    .flatten()
+                {
+                    let g = |k: &str| row.get(k).and_then(|x| x.as_str()).unwrap_or("");
+                    let col = g("col").to_string();
+                    found.push((
+                        col.clone(),
+                        format!("{}.{}.{} in database {}", g("schema"), g("rel"), col, name),
+                    ));
+                }
+            }
+            Err(e) => {
+                first_err.get_or_insert(e);
+            }
+        }
+    }
+    let added = validate::set_derived_names(found.iter().map(|(c, _)| c.clone()).collect());
+    for (col, place) in &found {
+        if added.contains(&col.to_lowercase()) {
+            eprintln!(
+                "MCP_REDACT_COLUMNS: {} is a generated column computed from a redacted column, so it \
+                 is redacted too (by name, in every table)",
+                setup_sql::comment_safe(place)
+            );
+        }
+    }
+    // A redacted name may itself make further generated columns derived; repeat until stable.
+    if !added.is_empty() && first_err.is_none() {
+        return resolve_derived_redaction();
+    }
+    // Then the views over any of them, now that the column set is complete.
+    if first_err.is_none() {
+        if let Err(e) = resolve_dependent_views() {
+            first_err = Some(e);
+        }
+    }
+    match first_err {
+        None => {
+            DERIVED_READY.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+        Some(e) => Err(e),
+    }
+}
+
+/// One row of [`VIEWS_SQL`].
+struct DependentView {
+    role: String,
+    schema: String,
+    rel: String,
+    nspname: String,
+    relname: String,
+    kind: String,
+    invoker: bool,
+    source: String,
+    readable: bool,
+}
+
+fn dependent_views(db: &str) -> Result<Vec<DependentView>, String> {
+    let pats: Vec<String> = validate::redacted_column_list();
+    let v = query_catalog(VIEWS_SQL, &[&pats], Some(db))?;
+    let mut out = Vec::new();
+    for row in v
+        .get("rows")
+        .and_then(|r| r.as_array())
+        .into_iter()
+        .flatten()
+    {
+        let g = |k: &str| {
+            row.get(k)
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string()
+        };
+        let b = |k: &str| row.get(k).and_then(|x| x.as_bool()).unwrap_or(false);
+        out.push(DependentView {
+            role: g("role"),
+            schema: g("schema"),
+            rel: g("rel"),
+            nspname: g("nspname"),
+            relname: g("relname"),
+            kind: g("kind"),
+            invoker: b("invoker"),
+            source: g("source"),
+            // Unknown counts as readable: the privilege check fails closed.
+            readable: row
+                .get("readable")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(true),
+        });
+    }
+    Ok(out)
+}
+
+fn resolve_dependent_views() -> Result<(), String> {
+    let mut found = Vec::new();
+    for name in configured_databases() {
+        for v in dependent_views(&name)? {
+            found.push(validate::DerivedView {
+                relname: v.relname.to_lowercase(),
+                place: format!(
+                    "{} {}.{} in database {}",
+                    v.kind, v.nspname, v.relname, name
+                ),
+                source: v.source,
+            });
+        }
+    }
+    for v in validate::set_derived_views(found) {
+        eprintln!(
+            "MCP_REDACT_COLUMNS: {} reads the redacted column {}, so queries naming it are refused \
+             (by name, in every schema)",
+            setup_sql::comment_safe(&v.place),
+            setup_sql::comment_safe(&v.source)
+        );
+    }
+    Ok(())
+}
+
+static DERIVED_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// For a data request under redaction: not before the derived columns are known. Tries once inline
+/// (the start-up thread may simply not have got there yet); fail-closed if it cannot.
+pub(crate) fn ensure_derived_redaction() -> Option<String> {
+    if !validate::redaction_configured() || DERIVED_READY.load(std::sync::atomic::Ordering::SeqCst)
+    {
+        return None;
+    }
+    match resolve_derived_redaction() {
+        Ok(()) => None,
+        Err(e) => Some(format!(
+            "MCP_REDACT_COLUMNS: the database could not be asked which generated columns are \
+             computed from a redacted column, so no data is served until it can ({e})"
+        )),
+    }
+}
+
+/// The periodic part, run on the posture re-check's schedule. Generated columns and views created
+/// after start-up are picked up within one interval. Under `MCP_REDACT_REQUIRE_REVOKE=1` the
+/// privilege check runs again on every re-check: while the role can read a listed column, or a
+/// column or view computed from one, data is not served; once it cannot, serving resumes. Without
+/// strict mode, the check runs only when something new was found, and warns.
+pub(crate) fn refresh_derived_redaction() {
+    use std::sync::atomic::Ordering::SeqCst;
+    // Only after the start-up resolution (and its privilege check) has run: before that, the start-up
+    // path is the one that reports, and two threads reporting the same columns helps nobody.
+    if !validate::redaction_configured() || !DERIVED_READY.load(SeqCst) {
+        return;
+    }
+    let count = || validate::derived_names().len() + validate::derived_views_count();
+    let before = count();
+    let resolved = resolve_derived_redaction().is_ok();
+    let grew = count() != before;
+    let strict = std::env::var("MCP_REDACT_REQUIRE_REVOKE").is_ok_and(|v| v == "1" || v == "true");
+    if !strict && !grew {
+        return;
+    }
+    if !resolved {
+        // Fail closed in strict mode: an incomplete picture is not a verified one. The posture
+        // re-check reports the unreachable database itself.
+        if strict {
+            REDACTION_EXPOSED.store(true, SeqCst);
+        }
+        return;
+    }
+    match verify_redaction_once() {
+        Verdict::Exposed(exposed) => {
+            let was = REDACTION_EXPOSED.swap(strict, SeqCst);
+            if !was || grew {
+                eprintln!(
+                    "WARNING: re-check: the role can read a redacted column, or a generated column or \
+                     view computed from one. Run:"
+                );
+                for line in &exposed {
+                    eprintln!("{}", line);
+                }
+                if strict {
+                    eprintln!(
+                        "MCP_REDACT_REQUIRE_REVOKE=1 — no data is served until they are revoked."
+                    );
+                }
+            }
+        }
+        Verdict::Verified => {
+            if REDACTION_EXPOSED.swap(false, SeqCst) {
+                eprintln!(
+                    "MCP_REDACT_COLUMNS: re-check found the privileges revoked; serving resumes."
+                );
+            }
+        }
+        Verdict::Unknown(_) => {
+            if strict {
+                REDACTION_EXPOSED.store(true, SeqCst);
+            }
+        }
+    }
+}
+
+/// What the privilege check cannot see: code that runs with someone else's privileges, where
+/// PostgreSQL records no column dependency. Listed once at start-up under strict redaction, so the
+/// operator can revoke what the role does not need. A warning, never a refusal: most of these are
+/// legitimate, and the server cannot tell which read a redacted column.
+fn warn_uncovered_paths() {
+    const FUNCS: &str = "SELECT p.oid::regprocedure::text AS name FROM pg_proc p \
+         JOIN pg_namespace n ON n.oid = p.pronamespace \
+         WHERE p.prosecdef AND n.nspname NOT IN ('pg_catalog', 'information_schema') \
+           AND has_function_privilege(p.oid, 'EXECUTE') ORDER BY 1 LIMIT 50";
+    const FOREIGN: &str = "SELECT c.oid::regclass::text AS name FROM pg_class c \
+         WHERE c.relkind = 'f' \
+           AND (has_table_privilege(c.oid, 'SELECT') OR has_any_column_privilege(c.oid, 'SELECT')) \
+         ORDER BY 1 LIMIT 50";
+    for db in configured_databases() {
+        for (sql, what) in [
+            (FUNCS, "SECURITY DEFINER functions the role can execute"),
+            (FOREIGN, "foreign tables the role can read"),
+        ] {
+            let Ok(v) = query_catalog(sql, &[], Some(&db)) else {
+                continue;
+            };
+            let names: Vec<String> = v
+                .get("rows")
+                .and_then(|r| r.as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(|r| r.get("name").and_then(|n| n.as_str()))
+                .map(setup_sql::comment_safe)
+                .collect();
+            if !names.is_empty() {
+                eprintln!(
+                    "WARNING: MCP_REDACT_REQUIRE_REVOKE does not cover {what} (database {}): {}. \
+                     They run with another role's privileges or credentials and can return a \
+                     redacted value. Revoke what the role does not need.",
+                    setup_sql::comment_safe(&db),
+                    names.join(", ")
+                );
+            }
+        }
+    }
+}
+
+/// Raised under strict redaction while a re-check finds (or cannot rule out) a readable redacted
+/// column, derived column or view.
+static REDACTION_EXPOSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn redaction_exposed() -> bool {
+    REDACTION_EXPOSED.load(std::sync::atomic::Ordering::SeqCst)
 }
 
 /// Raised while `MCP_REDACT_REQUIRE_REVOKE=1` is waiting for a database verdict.
@@ -249,6 +619,32 @@ fn verify_redaction_once() -> Verdict {
             failed += 1;
             continue;
         };
+        // Views and materialized views over a redacted column run with their owner's privileges:
+        // the role reads the value through them whatever its own column grants say. Each one it can
+        // SELECT from is exposed as a whole, and re-granting some of its columns would not help, so
+        // the fix is a plain REVOKE. A `security_invoker` view is checked with the caller's own
+        // privileges by PostgreSQL and is not counted.
+        let Ok(views) = dependent_views(&name) else {
+            failed += 1;
+            continue;
+        };
+        let mut whole: Vec<(String, String)> = Vec::new();
+        for dv in views.iter().filter(|d| !d.invoker) {
+            whole.push((dv.schema.clone(), dv.rel.clone()));
+            if dv.readable {
+                exposed.push(format!(
+                    "  -- {} {}.{} in database {} reads {}\n  REVOKE SELECT ON {}.{} FROM {};",
+                    dv.kind,
+                    setup_sql::comment_safe(&dv.schema),
+                    setup_sql::comment_safe(&dv.rel),
+                    setup_sql::comment_safe(&name),
+                    setup_sql::comment_safe(&dv.source),
+                    dv.schema,
+                    dv.rel,
+                    dv.role
+                ));
+            }
+        }
         let empty = vec![];
         for row in v.get("rows").and_then(|r| r.as_array()).unwrap_or(&empty) {
             let get = |k: &str| {
@@ -258,6 +654,9 @@ fn verify_redaction_once() -> Verdict {
                     .to_string()
             };
             let (role, schema, rel) = (get("role"), get("schema"), get("rel"));
+            if whole.contains(&(schema.clone(), rel.clone())) {
+                continue; // reported above, as a whole
+            }
             let keep = get("keep");
             // Everything inside a `--` comment goes through `comment_safe`: a newline in a table name
             // would otherwise end the comment and start a statement of the attacker's choosing.
@@ -1145,6 +1544,21 @@ pub(crate) fn preflight_config() {
         );
     }
 
+    // Strict redaction is a promise about the role's privileges WHILE serving. Generated columns and
+    // views over a redacted column are discovered at start-up and on each posture re-check; with the
+    // re-check off, one created after start-up would be served until restart (0.1.15 review).
+    if validate::redaction_configured()
+        && std::env::var("MCP_REDACT_REQUIRE_REVOKE").is_ok_and(|v| v == "1" || v == "true")
+        && crate::posture::recheck_interval().is_none()
+    {
+        fatal.push(
+            "MCP_REDACT_REQUIRE_REVOKE=1 needs the posture re-check: with MCP_POSTURE_RECHECK_SECS=0 \
+             a view or generated column over a redacted column created after start-up would never \
+             be checked. Set MCP_POSTURE_RECHECK_SECS to a number of seconds (default 60), or drop \
+             MCP_REDACT_REQUIRE_REVOKE"
+                .into(),
+        );
+    }
     if !fatal.is_empty() {
         eprintln!("CONFIGURATION ERROR — the server will not start:");
         for f in &fatal {

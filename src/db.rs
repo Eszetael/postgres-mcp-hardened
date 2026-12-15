@@ -773,7 +773,14 @@ pub(crate) fn redact_patterns() -> &'static [String] {
 /// the column was never selected cannot tell configuration from absence. Saying so up front is the
 /// difference between a masked field and a silent one.
 pub(crate) fn redacted_columns() -> Vec<String> {
-    redact_patterns().to_vec()
+    let mut v = redact_patterns().to_vec();
+    // Generated columns computed from a redacted one (see `validate::derived_names`).
+    for d in crate::validate::derived_names() {
+        if !v.contains(&d) {
+            v.push(d);
+        }
+    }
+    v
 }
 
 /// Returns the column names actually masked in these rows.
@@ -782,13 +789,13 @@ pub(crate) fn redacted_columns() -> Vec<String> {
 /// happened: a query against a table with no sensitive column still came back saying
 /// `redactedColumns: ["password"]`, which reads as "something here was hidden".
 pub(crate) fn redact_rows(rows: &mut [Value]) -> std::collections::BTreeSet<String> {
-    let pats = redact_patterns();
+    let pats = redacted_columns();
     let mut masked = std::collections::BTreeSet::new();
     if pats.is_empty() {
         return masked;
     }
     for row in rows.iter_mut() {
-        redact_value(row, pats, &mut masked);
+        redact_value(row, &pats, &mut masked);
     }
     masked
 }

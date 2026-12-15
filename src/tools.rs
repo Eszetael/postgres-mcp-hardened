@@ -120,7 +120,9 @@ pub(crate) fn handle_list_tables(args: &Value) -> Value {
         "       obj_description(c.oid) AS description ",
         "FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace ",
         "WHERE n.nspname = $1 AND c.relkind IN ('r','p','v','m','f') ",
-        "  AND has_table_privilege(c.oid, 'SELECT') AND (NOT c.relispartition OR $2) ",
+        // Any readable column, as `describe_table` decides: a table granted column by column (the
+        // redaction setup) was describable but missing from this list until 0.1.15.
+        "  AND has_any_column_privilege(c.oid, 'SELECT') AND (NOT c.relispartition OR $2) ",
         "ORDER BY c.relname"
     );
     if let Some(e) = schema_missing(schema, db) {
@@ -134,7 +136,8 @@ pub(crate) fn handle_list_tables(args: &Value) -> Value {
             // partially visible, so listing it should show what is permitted rather than deny the
             // question — an agent that cannot discover what it MAY read ends up guessing, and the
             // operator switches the allowlist off.
-            let v = filter_visible_rows(v, schema, "table_name");
+            let mut v = filter_visible_rows(v, schema, "table_name");
+            mark_redacted_views(&mut v);
             audit("list_tables", "allowed", None);
             ok_content(&v)
         }
@@ -250,7 +253,7 @@ pub(crate) fn resources_of(db: Option<&str>) -> Value {
         "FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace ",
         "WHERE n.nspname NOT IN ('pg_catalog', 'information_schema') ",
         "  AND n.nspname NOT LIKE 'pg_toast%' AND n.nspname NOT LIKE 'pg_temp%' ",
-        "  AND c.relkind IN ('r','p','v','m','f') AND has_table_privilege(c.oid, 'SELECT') ",
+        "  AND c.relkind IN ('r','p','v','m','f') AND has_any_column_privilege(c.oid, 'SELECT') ",
         // Partition CHILDREN are an implementation detail: a table split by month adds dozens of
         // near-identical entries and drowns the real schema. The parent is listed; set
         // MCP_SHOW_PARTITIONS=1 to see the children too.
@@ -428,6 +431,29 @@ pub(crate) fn handle_resources_read(params: &Value) -> Value {
     }
 }
 
+fn redacted_view_note(dv: &crate::validate::DerivedView) -> String {
+    format!(
+        "reads the redacted column {}: queries naming this relation are refused",
+        dv.source
+    )
+}
+
+/// Flags, in a table list, the views a query may not name because they read a redacted column.
+fn mark_redacted_views(v: &mut Value) {
+    if let Some(rows) = v.get_mut("rows").and_then(|r| r.as_array_mut()) {
+        for row in rows.iter_mut() {
+            let dv = row
+                .get("table_name")
+                .and_then(|c| c.as_str())
+                .and_then(crate::validate::derived_view);
+            if let (Some(dv), Some(o)) = (dv, row.as_object_mut()) {
+                o.insert("redacted".into(), json!(true));
+                o.insert("redaction_note".into(), json!(redacted_view_note(&dv)));
+            }
+        }
+    }
+}
+
 /// Flags the columns this server will refuse to hand over, so the caller learns it while planning
 /// rather than when a finished query is rejected.
 fn mark_redacted_columns(v: &mut Value) {
@@ -443,11 +469,23 @@ fn mark_redacted_columns(v: &mut Value) {
                 .map(|c| pats.iter().any(|p| *p == c.to_lowercase()))
                 .unwrap_or(false);
             if hit {
+                let derived = row
+                    .get("column_name")
+                    .and_then(|c| c.as_str())
+                    .is_some_and(|c| {
+                        let c = c.to_lowercase();
+                        crate::validate::derived_names().contains(&c)
+                            && !crate::db::redact_patterns().contains(&c)
+                    });
                 if let Some(o) = row.as_object_mut() {
                     o.insert("redacted".into(), json!(true));
                     o.insert(
                         "redaction_note".into(),
-                        json!("configured in MCP_REDACT_COLUMNS: values are masked and the column cannot be referenced"),
+                        if derived {
+                            json!("generated from a column in MCP_REDACT_COLUMNS: values are masked and the column cannot be referenced")
+                        } else {
+                            json!("configured in MCP_REDACT_COLUMNS: values are masked and the column cannot be referenced")
+                        },
                     );
                 }
             }
@@ -482,7 +520,21 @@ pub(crate) fn handle_describe_table(args: &Value) -> Value {
         "SELECT a.attname AS column_name, ",
         "       format_type(a.atttypid, a.atttypmod) AS data_type, ",
         "       CASE WHEN a.attnotnull THEN 'NO' ELSE 'YES' END AS is_nullable, ",
-        "       pg_get_expr(ad.adbin, ad.adrelid) AS column_default, ",
+        // A generated column's expression names the columns it is computed from, and those may be
+        // the ones the role cannot read (`right(ssn, 4)` under a grant that leaves `ssn` out). The
+        // expression is shown only when every column of this table it depends on is readable;
+        // otherwise it is null and `is_generated` still says what the column is. The dependency is
+        // looked up both ways PostgreSQL has recorded it (from the default, from the column).
+        "       CASE WHEN a.attgenerated = '' OR NOT EXISTS (",
+        "              SELECT 1 FROM pg_depend d ",
+        "              WHERE ((d.classid = 'pg_attrdef'::regclass AND d.objid = ad.oid) ",
+        "                  OR (d.classid = 'pg_class'::regclass AND d.objid = rel.oid ",
+        "                      AND d.objsubid = a.attnum)) ",
+        "                AND d.refclassid = 'pg_class'::regclass AND d.refobjid = rel.oid ",
+        "                AND NOT CASE WHEN d.refobjsubid = 0 THEN has_table_privilege(rel.oid, 'SELECT') ",
+        "                             ELSE has_column_privilege(rel.oid, d.refobjsubid::int2, 'SELECT') END) ",
+        "            THEN pg_get_expr(ad.adbin, ad.adrelid) END AS column_default, ",
+        "       a.attgenerated <> '' AS is_generated, ",
         "       col_description(rel.oid, a.attnum) AS description, ",
         "       COALESCE(i.indisprimary, false) AS is_primary_key, ",
         // FOREIGN KEY: without it the agent guesses what to join on — and guessing from column names
@@ -493,6 +545,9 @@ pub(crate) fn handle_describe_table(args: &Value) -> Value {
         "        JOIN pg_attribute a2 ON a2.attrelid = con.confrelid ",
         "             AND a2.attnum = con.confkey[array_position(con.conkey, a.attnum)] ",
         "        WHERE con.contype = 'f' AND con.conrelid = rel.oid AND a.attnum = ANY (con.conkey) ",
+        // The same rule for the column a foreign key points at: its name is shown only if the
+        // role could read it.
+        "          AND has_column_privilege(con.confrelid, a2.attnum, 'SELECT') ",
         "        LIMIT 1) AS references_column, ",
         "       obj_description(rel.oid) AS table_description ",
         "FROM pg_class rel ",
@@ -501,7 +556,11 @@ pub(crate) fn handle_describe_table(args: &Value) -> Value {
         "LEFT JOIN pg_attrdef ad ON ad.adrelid = rel.oid AND ad.adnum = a.attnum ",
         "LEFT JOIN pg_index i ON i.indrelid = rel.oid AND i.indisprimary AND a.attnum = ANY (i.indkey) ",
         "WHERE ns.nspname = $1 AND rel.relname = $2 AND rel.relkind IN ('r','p','v','m','f') ",
-        "  AND has_table_privilege(rel.oid, 'SELECT') ",
+        // Column by column, not the table as a whole. The setup `--print-setup-sql` writes for a
+        // redacted column grants SELECT on the other columns only, and a table-level check called
+        // that table "not found" (until 0.1.15). `has_column_privilege` is also true when the table
+        // itself is granted; a column the role cannot read is left out, name and type included.
+        "  AND has_column_privilege(rel.oid, a.attnum, 'SELECT') ",
         "ORDER BY a.attnum"
     );
     if let Some(e) = schema_missing(schema, db) {
@@ -513,6 +572,11 @@ pub(crate) fn handle_describe_table(args: &Value) -> Value {
             // Planning a query against a redacted column and finding out only when the finished
             // statement is refused costs a rewrite. The column list is where that belongs.
             mark_redacted_columns(&mut v);
+            if let Some(dv) = crate::validate::derived_view(table) {
+                if let Some(o) = v.as_object_mut() {
+                    o.insert("redactedView".into(), json!(redacted_view_note(&dv)));
+                }
+            }
             let v = v;
             // Pusty wynik = tabela nie istnieje albo rola jej nie widzi. Bez tego agent dostaje
             // `returnedRows: 0` and reads it as "a table with no columns" — a hallucination instead of an error.
