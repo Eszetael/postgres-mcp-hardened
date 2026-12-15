@@ -482,7 +482,21 @@ pub(crate) fn handle_describe_table(args: &Value) -> Value {
         "SELECT a.attname AS column_name, ",
         "       format_type(a.atttypid, a.atttypmod) AS data_type, ",
         "       CASE WHEN a.attnotnull THEN 'NO' ELSE 'YES' END AS is_nullable, ",
-        "       pg_get_expr(ad.adbin, ad.adrelid) AS column_default, ",
+        // A generated column's expression names the columns it is computed from, and those may be
+        // the ones the role cannot read (`right(ssn, 4)` under a grant that leaves `ssn` out). The
+        // expression is shown only when every column of this table it depends on is readable;
+        // otherwise it is null and `is_generated` still says what the column is. The dependency is
+        // looked up both ways PostgreSQL has recorded it (from the default, from the column).
+        "       CASE WHEN a.attgenerated = '' OR NOT EXISTS (",
+        "              SELECT 1 FROM pg_depend d ",
+        "              WHERE ((d.classid = 'pg_attrdef'::regclass AND d.objid = ad.oid) ",
+        "                  OR (d.classid = 'pg_class'::regclass AND d.objid = rel.oid ",
+        "                      AND d.objsubid = a.attnum)) ",
+        "                AND d.refclassid = 'pg_class'::regclass AND d.refobjid = rel.oid ",
+        "                AND NOT CASE WHEN d.refobjsubid = 0 THEN has_table_privilege(rel.oid, 'SELECT') ",
+        "                             ELSE has_column_privilege(rel.oid, d.refobjsubid::int2, 'SELECT') END) ",
+        "            THEN pg_get_expr(ad.adbin, ad.adrelid) END AS column_default, ",
+        "       a.attgenerated <> '' AS is_generated, ",
         "       col_description(rel.oid, a.attnum) AS description, ",
         "       COALESCE(i.indisprimary, false) AS is_primary_key, ",
         // FOREIGN KEY: without it the agent guesses what to join on — and guessing from column names

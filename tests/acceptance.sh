@@ -1713,6 +1713,17 @@ case "$r" in *email*) no "describe_table showed a column the role cannot read" "
 r=$(tool describe_table '{"schema":"public","table":"orders"}' | body)
 case "$r" in *"not found or not visible"*) ok "a table with no readable column is still not visible";; *) no "describe_table showed a table the role cannot read" "$r";; esac
 stop
+# A generated column's expression names the columns it is computed from. Under a column grant that
+# leaves them out, describe_table showed `(salary * (2)::numeric)` and `"right"(ssn, 4)`.
+docker exec acc_pg psql -U postgres -qc "CREATE TABLE emp(id int primary key, name text, salary numeric, ssn text, bonus numeric GENERATED ALWAYS AS (salary*2) STORED, ssn_last4 text GENERATED ALWAYS AS (right(ssn,4)) STORED, name_up text GENERATED ALWAYS AS (upper(name)) STORED); CREATE ROLE acc_genc LOGIN PASSWORD 'g'; GRANT CONNECT ON DATABASE postgres TO acc_genc; GRANT USAGE ON SCHEMA public TO acc_genc; GRANT SELECT (id, name, bonus, ssn_last4, name_up) ON emp TO acc_genc;" >/dev/null
+for redact in "" "MCP_REDACT_COLUMNS=ssn"; do
+  start DATABASE_URL="postgres://acc_genc:g@127.0.0.1:$PGPORT_ACC/postgres" MCP_RATE_RPM=0 $redact
+  r=$(tool describe_table '{"schema":"public","table":"emp"}' | body)
+  case "$r" in *'"column_name":"bonus"'*'"column_name":"ssn_last4"'*) case "$r" in *salary*|*ssn\"*|*'(ssn'*) no "a generated column's expression named a column the role cannot read (${redact:-no redaction})" "$r";; *) ok "generated columns hide expressions over unreadable columns (${redact:-no redaction})";; esac;;
+               *) no "generated columns missing from describe_table (${redact:-no redaction})" "$r";; esac
+  case "$r" in *'"column_default":"upper(name)"'*'"is_generated":true'*) ok "and show the expression when every column in it is readable (${redact:-no redaction})";; *) no "a readable generated expression was hidden (${redact:-no redaction})" "$r";; esac
+  stop
+done
 # G4: a connection that starts a request and never finishes it is closed
 start DATABASE_URL="$URL" MCP_CONN_TIMEOUT_SECS=3 MCP_STATEMENT_TIMEOUT=0
 python3 - "$PORT" <<'PY4' && ok "a stalled connection is closed after MCP_CONN_TIMEOUT_SECS" || no "a stalled connection was left open" ""
