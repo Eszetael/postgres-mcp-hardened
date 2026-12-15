@@ -343,6 +343,9 @@ pub(crate) struct Guarded {
     last_call: Instant,
     /// A request has started and no response byte has gone out yet.
     receiving: bool,
+    /// Bytes of an interim `1xx` response (`100 Continue`) still to be written. They do not end the
+    /// request: its body comes after them.
+    interim_left: usize,
     /// The idle clock is running (the server is waiting for the next request).
     idle_armed: bool,
     slot: Arc<Slot>,
@@ -374,6 +377,7 @@ impl Guarded {
             hard_end: end_of_life + clocks.budget,
             last_call: end_of_life.checked_sub(clocks.idle).unwrap_or(now),
             receiving: false,
+            interim_left: 0,
             idle_armed: true,
             slot,
             table,
@@ -438,6 +442,23 @@ impl Drop for Guarded {
             }
         }
     }
+}
+
+/// The length of the interim response at the start of `data` (`HTTP/1.x 1xx ...\r\n\r\n`), or 0.
+/// `101 Switching Protocols` is final: after it the connection is no longer HTTP. A head not
+/// complete within `data` counts as final, which is what every response was until 0.1.15.
+fn interim_len(data: &[u8]) -> usize {
+    let interim = data.len() > 12
+        && data.starts_with(b"HTTP/1.")
+        && data[8] == b' '
+        && data[9] == b'1'
+        && &data[9..12] != b"101";
+    if !interim {
+        return 0;
+    }
+    data.windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map_or(0, |i| i + 4)
 }
 
 fn timed_out() -> io::Error {
@@ -514,6 +535,27 @@ impl AsyncWrite for Guarded {
         }
         match Pin::new(&mut this.inner).poll_write(cx, data) {
             Poll::Ready(Ok(n)) if n > 0 => {
+                // An interim response (`100 Continue` to `Expect: 100-continue`) is not the answer:
+                // the client sends the body only after it, so the request is still in progress and
+                // its clock keeps running from the first byte. Ending the request here refused a
+                // body that arrived after the end of life, and restarting the clock would have
+                // given a dribbled body a second budget.
+                let interim = if this.interim_left > 0 {
+                    this.interim_left
+                } else if this.receiving {
+                    interim_len(data)
+                } else {
+                    0
+                };
+                if interim > 0 {
+                    this.touch();
+                    if n <= interim {
+                        this.interim_left = interim - n;
+                        return Poll::Ready(Ok(n));
+                    }
+                    // The rest of this write is the final response.
+                    this.interim_left = 0;
+                }
                 // A response byte went out: the request was whole. The clock now measures the
                 // progress of the response; a client that stops reading stalls it.
                 this.touch();
@@ -840,7 +882,10 @@ mod tests {
         }
         let (lim, addr) = listener(8, 8, c).await;
         let app = axum::Router::new()
-            .route("/", axum::routing::get(slow))
+            .route(
+                "/",
+                axum::routing::get(slow).post(|b: String| async move { b }),
+            )
             .layer(axum::middleware::from_fn(close_near_end_of_life));
         tokio::spawn(async move {
             axum::serve(lim, app.into_make_service_with_connect_info::<Peer>())
@@ -939,5 +984,102 @@ mod tests {
         assert!(served > 5, "{served}");
         assert!(took >= Duration::from_millis(800), "{took:?}");
         assert!(took < Duration::from_millis(1_500), "{took:?}");
+    }
+
+    /// `Expect: 100-continue` just before the end of life: `100 Continue` is not the answer, so the
+    /// body that follows after the end of life is still part of the request, and the final response
+    /// arrives whole with `Connection: close`.
+    #[tokio::test]
+    async fn a_body_sent_after_100_continue_past_the_end_of_life_is_still_taken() {
+        let addr = http_server(clocks(2_000, 300, 1_000)).await;
+        let started = std::time::Instant::now();
+        let mut c = TcpStream::connect(addr).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let (_, body) = get(&mut c, 0).await.unwrap();
+        assert_eq!(body, b"done");
+        tokio::time::sleep(Duration::from_millis(850).saturating_sub(started.elapsed())).await;
+        c.write_all(
+            b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nExpect: 100-continue\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut b = [0u8; 1024];
+        let n = c.read(&mut b).await.unwrap();
+        assert!(
+            b[..n].starts_with(b"HTTP/1.1 100 Continue"),
+            "{}",
+            String::from_utf8_lossy(&b[..n])
+        );
+        tokio::time::sleep(Duration::from_millis(1_150).saturating_sub(started.elapsed())).await;
+        c.write_all(b"hello")
+            .await
+            .expect("the body is still wanted");
+        let mut raw = Vec::new();
+        loop {
+            match tokio::time::timeout(Duration::from_secs(3), c.read(&mut b)).await {
+                Ok(Ok(0)) => break,
+                Ok(Ok(n)) => raw.extend_from_slice(&b[..n]),
+                Ok(Err(e)) => panic!("{e}"),
+                Err(_) => panic!("the server did not close after the response"),
+            }
+        }
+        let text = String::from_utf8_lossy(&raw).to_ascii_lowercase();
+        assert!(text.starts_with("http/1.1 200"), "{text}");
+        assert!(text.contains("connection: close"), "{text}");
+        assert!(text.ends_with("\r\n\r\nhello"), "{text}");
+    }
+
+    /// Writing `100 Continue` neither ends the request nor restarts its clock: a body dribbled after
+    /// it is cut one budget after the request's first byte.
+    #[tokio::test]
+    async fn an_interim_response_does_not_give_a_dribbled_body_a_second_budget() {
+        let (mut lim, addr) = listener(8, 8, clocks(500, 500, 60_000)).await;
+        let mut c = TcpStream::connect(addr).await.unwrap();
+        let (mut io, _) = lim.accept().await;
+        c.write_all(b"POST / HTTP/1.1\r\nExpect: 100-continue\r\n\r\n")
+            .await
+            .unwrap();
+        let started = std::time::Instant::now();
+        let mut b = [0u8; 256];
+        assert!(io.read(&mut b).await.unwrap() > 0);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        io.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
+            .await
+            .unwrap();
+        assert!(
+            io.slot.busy.load(Ordering::SeqCst),
+            "still a request in progress"
+        );
+        let writer = tokio::spawn(async move {
+            for _ in 0..40 {
+                if c.write_all(b"x").await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        });
+        let err = loop {
+            match io.read(&mut b).await {
+                Ok(0) => panic!("closed without a timeout"),
+                Ok(_) => continue,
+                Err(e) => break e,
+            }
+        };
+        let took = started.elapsed();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(took < Duration::from_millis(750), "{took:?}");
+        writer.abort();
+    }
+
+    #[test]
+    fn only_a_complete_1xx_head_other_than_101_is_interim() {
+        assert_eq!(interim_len(b"HTTP/1.1 100 Continue\r\n\r\n"), 25);
+        assert_eq!(
+            interim_len(b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200"),
+            25
+        );
+        assert_eq!(interim_len(b"HTTP/1.1 101 Switching Protocols\r\n\r\n"), 0);
+        assert_eq!(interim_len(b"HTTP/1.1 200 OK\r\n\r\n"), 0);
+        assert_eq!(interim_len(b"HTTP/1.1 100 Cont"), 0);
     }
 }
