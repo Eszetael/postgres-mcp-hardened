@@ -43,6 +43,15 @@
   a table with a redacted column and contains any whole-row reference; a view with a whole-row
   reference to some other table in the same definition is refused too. A view that names no
   column at all (`SELECT count(*) FROM emp`) is not refused.
+- **What strict mode establishes.** At start-up and on each posture re-check, `MCP_REDACT_REQUIRE_REVOKE=1` confirms the role holds no
+  SELECT on any listed column, on a generated column computed from one, or on any view or
+  materialized view that reads one (by column or whole row) and is not `security_invoker`. It does
+  not cover code that runs with someone else's privileges where PostgreSQL records no column
+  dependency: `SECURITY DEFINER` functions, foreign tables and other server-side credentials, and
+  copies of the data under other names. Objects created between re-checks are covered from the next
+  re-check. "Verified" means the listed privileges were absent when checked. In strict mode the
+  start-up log also lists the `SECURITY DEFINER` functions (outside `pg_catalog`) the role can
+  execute and the foreign tables it can read, so they can be revoked where not needed.
 - **What to check now, on any version.** In psql, as a superuser, with your `MCP_REDACT_COLUMNS`
   list and your server's role, this lists every view and materialized view that reads a redacted
   column and whether the role can read it; revoke SELECT on each one marked `true`:

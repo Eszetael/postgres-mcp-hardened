@@ -268,6 +268,16 @@ falsifying one is a pull request rather than an argument. If you can make this s
 from a redacted column against a role that has been set up as `--print-setup-sql` describes, that is
 not a bug report — it is a hole in this document, and we would like to know.
 
+What the strict redaction check does and does not establish: at start-up and on each posture re-check, `MCP_REDACT_REQUIRE_REVOKE=1` confirms the role holds no
+SELECT on any listed column, on a generated column computed from one, or on any view or
+materialized view that reads one (by column or whole row) and is not `security_invoker`. It does
+not cover code that runs with someone else's privileges where PostgreSQL records no column
+dependency: `SECURITY DEFINER` functions, foreign tables and other server-side credentials, and
+copies of the data under other names. Objects created between re-checks are covered from the next
+re-check. "Verified" means the listed privileges were absent when checked. In strict mode the
+start-up log also lists the `SECURITY DEFINER` functions (outside `pg_catalog`) the role can
+execute and the foreign tables it can read, so they can be revoked where not needed.
+
 Reports: see `SECURITY.md`. An accepted report becomes a line in the corpus, credited.
 
 ## History

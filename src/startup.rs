@@ -20,7 +20,8 @@ use crate::*;
 /// positional alias list. Enumerating shapes is a race the SQL language wins. So the server stops
 /// asserting and goes and looks: for every configured database it reports which tables still let the
 /// connected role read a redacted column, with the statement that fixes it. `MCP_REDACT_REQUIRE_REVOKE=1`
-/// turns that report into a refusal to run — which is the only way this setting becomes a guarantee.
+/// turns that report into a refusal to run. What it establishes, and what it does not (SECURITY
+/// DEFINER functions, foreign tables, copies under other names), is stated in SECURITY.md.
 ///
 /// It runs in the background: connecting at startup would trade a lazy, diagnosable first connection
 /// for a server that will not start when the database is briefly unavailable.
@@ -166,9 +167,16 @@ pub(crate) fn spawn_redaction_verification() {
             match verify_redaction_once() {
                 Verdict::Verified => {
                     eprintln!(
-                        "MCP_REDACT_COLUMNS: verified against the database — the connected role cannot read \
-                         those columns anywhere. Redaction is enforced by PostgreSQL, not only by this server."
+                        "MCP_REDACT_COLUMNS: verified against the database: the role holds no SELECT on \
+                         the listed columns, on generated columns computed from them, or on views over \
+                         them that are not security_invoker (checked now{}). Not covered: SECURITY \
+                         DEFINER functions, foreign tables and other server-side credentials, and \
+                         copies of the data under other names.",
+                        if strict { " and on each posture re-check" } else { "" }
                     );
+                    if strict {
+                        warn_uncovered_paths();
+                    }
                     REDACTION_PENDING.store(false, std::sync::atomic::Ordering::SeqCst);
                     return;
                 }
@@ -453,39 +461,111 @@ pub(crate) fn ensure_derived_redaction() -> Option<String> {
     }
 }
 
-/// The periodic part, run on the posture re-check's schedule: a generated column added after start
-/// is picked up within one interval. Under `MCP_REDACT_REQUIRE_REVOKE=1` a new one the role can read
-/// stops data from being served (the start-up check would have refused to start).
+/// The periodic part, run on the posture re-check's schedule. Generated columns and views created
+/// after start-up are picked up within one interval. Under `MCP_REDACT_REQUIRE_REVOKE=1` the
+/// privilege check runs again on every re-check: while the role can read a listed column, or a
+/// column or view computed from one, data is not served; once it cannot, serving resumes. Without
+/// strict mode, the check runs only when something new was found, and warns.
 pub(crate) fn refresh_derived_redaction() {
+    use std::sync::atomic::Ordering::SeqCst;
     // Only after the start-up resolution (and its privilege check) has run: before that, the start-up
     // path is the one that reports, and two threads reporting the same columns helps nobody.
-    if !validate::redaction_configured() || !DERIVED_READY.load(std::sync::atomic::Ordering::SeqCst)
-    {
+    if !validate::redaction_configured() || !DERIVED_READY.load(SeqCst) {
         return;
     }
     let count = || validate::derived_names().len() + validate::derived_views_count();
     let before = count();
-    if resolve_derived_redaction().is_err() || count() == before {
+    let resolved = resolve_derived_redaction().is_ok();
+    let grew = count() != before;
+    let strict = std::env::var("MCP_REDACT_REQUIRE_REVOKE").is_ok_and(|v| v == "1" || v == "true");
+    if !strict && !grew {
         return;
     }
-    let strict = std::env::var("MCP_REDACT_REQUIRE_REVOKE").is_ok_and(|v| v == "1" || v == "true");
-    if let Verdict::Exposed(exposed) = verify_redaction_once() {
-        eprintln!(
-            "WARNING: a generated column or view computed from a redacted column is readable by the role. Run:"
-        );
-        for line in &exposed {
-            eprintln!("{}", line);
-        }
+    if !resolved {
+        // Fail closed in strict mode: an incomplete picture is not a verified one. The posture
+        // re-check reports the unreachable database itself.
         if strict {
-            eprintln!(
-                "MCP_REDACT_REQUIRE_REVOKE=1 — no data is served until restart after the fix."
-            );
-            REDACTION_EXPOSED.store(true, std::sync::atomic::Ordering::SeqCst);
+            REDACTION_EXPOSED.store(true, SeqCst);
+        }
+        return;
+    }
+    match verify_redaction_once() {
+        Verdict::Exposed(exposed) => {
+            let was = REDACTION_EXPOSED.swap(strict, SeqCst);
+            if !was || grew {
+                eprintln!(
+                    "WARNING: re-check: the role can read a redacted column, or a generated column or \
+                     view computed from one. Run:"
+                );
+                for line in &exposed {
+                    eprintln!("{}", line);
+                }
+                if strict {
+                    eprintln!(
+                        "MCP_REDACT_REQUIRE_REVOKE=1 — no data is served until they are revoked."
+                    );
+                }
+            }
+        }
+        Verdict::Verified => {
+            if REDACTION_EXPOSED.swap(false, SeqCst) {
+                eprintln!(
+                    "MCP_REDACT_COLUMNS: re-check found the privileges revoked; serving resumes."
+                );
+            }
+        }
+        Verdict::Unknown(_) => {
+            if strict {
+                REDACTION_EXPOSED.store(true, SeqCst);
+            }
         }
     }
 }
 
-/// Raised when a refresh found a newly derived column the role can read, under strict redaction.
+/// What the privilege check cannot see: code that runs with someone else's privileges, where
+/// PostgreSQL records no column dependency. Listed once at start-up under strict redaction, so the
+/// operator can revoke what the role does not need. A warning, never a refusal: most of these are
+/// legitimate, and the server cannot tell which read a redacted column.
+fn warn_uncovered_paths() {
+    const FUNCS: &str = "SELECT p.oid::regprocedure::text AS name FROM pg_proc p \
+         JOIN pg_namespace n ON n.oid = p.pronamespace \
+         WHERE p.prosecdef AND n.nspname NOT IN ('pg_catalog', 'information_schema') \
+           AND has_function_privilege(p.oid, 'EXECUTE') ORDER BY 1 LIMIT 50";
+    const FOREIGN: &str = "SELECT c.oid::regclass::text AS name FROM pg_class c \
+         WHERE c.relkind = 'f' \
+           AND (has_table_privilege(c.oid, 'SELECT') OR has_any_column_privilege(c.oid, 'SELECT')) \
+         ORDER BY 1 LIMIT 50";
+    for db in configured_databases() {
+        for (sql, what) in [
+            (FUNCS, "SECURITY DEFINER functions the role can execute"),
+            (FOREIGN, "foreign tables the role can read"),
+        ] {
+            let Ok(v) = query_catalog(sql, &[], Some(&db)) else {
+                continue;
+            };
+            let names: Vec<String> = v
+                .get("rows")
+                .and_then(|r| r.as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(|r| r.get("name").and_then(|n| n.as_str()))
+                .map(setup_sql::comment_safe)
+                .collect();
+            if !names.is_empty() {
+                eprintln!(
+                    "WARNING: MCP_REDACT_REQUIRE_REVOKE does not cover {what} (database {}): {}. \
+                     They run with another role's privileges or credentials and can return a \
+                     redacted value. Revoke what the role does not need.",
+                    setup_sql::comment_safe(&db),
+                    names.join(", ")
+                );
+            }
+        }
+    }
+}
+
+/// Raised under strict redaction while a re-check finds (or cannot rule out) a readable redacted
+/// column, derived column or view.
 static REDACTION_EXPOSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub(crate) fn redaction_exposed() -> bool {

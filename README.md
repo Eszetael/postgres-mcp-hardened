@@ -359,7 +359,7 @@ Beyond unit tests, the repository carries two harnesses that run in CI on every 
 - `--fuzz` — a deterministic fuzzer that mutates a corpus of known writes with transformations
   that do not change SQL meaning (comments, case, dollar-quoting, invisible Unicode, parentheses)
   and asserts that none of them ever becomes an allowed statement.
-- `tests/acceptance.sh` — an end-to-end suite that starts its own PostgreSQL and checks 498
+- `tests/acceptance.sh` — an end-to-end suite that starts its own PostgreSQL and checks 499
   behaviours: every write-bypass reported against the deprecated server (including the
   `COMMIT`/`END` injection), truthful results, schema introspection, protocol conformance,
   configuration mistakes failing loudly, audit tamper detection, fair use under load, and
@@ -820,6 +820,15 @@ defeated in review and are therefore described as depth rather than as boundarie
   too, and the check above covers it. So is a view or materialized view whose definition reads a
   redacted column (it runs with its owner's privileges): queries naming it are refused, and the
   check requires the role not to be able to SELECT from it, unless it is `security_invoker`.
+  At start-up and on each posture re-check, `MCP_REDACT_REQUIRE_REVOKE=1` confirms the role holds no
+  SELECT on any listed column, on a generated column computed from one, or on any view or
+  materialized view that reads one (by column or whole row) and is not `security_invoker`. It does
+  not cover code that runs with someone else's privileges where PostgreSQL records no column
+  dependency: `SECURITY DEFINER` functions, foreign tables and other server-side credentials, and
+  copies of the data under other names. Objects created between re-checks are covered from the next
+  re-check. "Verified" means the listed privileges were absent when checked. In strict mode the
+  start-up log also lists the `SECURITY DEFINER` functions (outside `pg_catalog`) the role can
+  execute and the foreign tables it can read, so they can be revoked where not needed.
 - **Prompt-injection aware:** row data is returned inside a `trusted="false"` provenance block with delimiters escaped, so a malicious cell can't hijack the agent.
 - **It generates the role you should be running as:** `--print-setup-sql` writes the DDL for a role
   that inherits nothing, bypasses nothing, creates nothing, reads only the relations you name, and —
