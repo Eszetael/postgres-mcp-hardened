@@ -38,8 +38,9 @@
   is checked by PostgreSQL with the caller's own privileges, so it does not fail the start-up check;
   queries naming it are still refused, which is the simpler rule. Discovery runs at start-up and on
   the posture re-check schedule, and no data is served until it has run once. A whole row
-  (`e::text`, `to_jsonb(e)`, `(SELECT x FROM emp x ...)`) is recorded by PostgreSQL as a column
-  dependency only when the view names no column of the table, so a view counts as soon as it reads
+  (`e::text`, `to_jsonb(e)`, `(SELECT x FROM emp x ...)`) leaves no dependency of its own in
+  PostgreSQL when the view also names a column of the table (it records a whole-table dependency
+  only when the view names none), so a view counts as soon as it reads
   a table with a redacted column and contains any whole-row reference; a view with a whole-row
   reference to some other table in the same definition is refused too. A view that names no
   column at all (`SELECT count(*) FROM emp`) is not refused.
@@ -49,7 +50,7 @@
   not cover code that runs with someone else's privileges where PostgreSQL records no column
   dependency: `SECURITY DEFINER` functions, foreign tables and other server-side credentials, and
   copies of the data under other names. Objects created between re-checks are covered from the next
-  re-check. "Verified" means the listed privileges were absent when checked. In strict mode the
+  re-check and served until then. "Verified" means the listed privileges were absent when checked. In strict mode the
   start-up log also lists the `SECURITY DEFINER` functions (outside `pg_catalog`) the role can
   execute and the foreign tables it can read, so they can be revoked where not needed.
 - **What to check now, on any version.** In psql, as a superuser, with your `MCP_REDACT_COLUMNS`

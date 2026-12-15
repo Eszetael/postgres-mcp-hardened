@@ -274,7 +274,7 @@ materialized view that reads one (by column or whole row) and is not `security_i
 not cover code that runs with someone else's privileges where PostgreSQL records no column
 dependency: `SECURITY DEFINER` functions, foreign tables and other server-side credentials, and
 copies of the data under other names. Objects created between re-checks are covered from the next
-re-check. "Verified" means the listed privileges were absent when checked. In strict mode the
+re-check and served until then. "Verified" means the listed privileges were absent when checked. In strict mode the
 start-up log also lists the `SECURITY DEFINER` functions (outside `pg_catalog`) the role can
 execute and the foreign tables it can read, so they can be revoked where not needed.
 
