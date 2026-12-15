@@ -70,6 +70,10 @@
   their expressions.
 - **Upgrade note.** A deployment with `MCP_REDACT_REQUIRE_REVOKE=1` whose role can read such a
   column or view will refuse to start after upgrading until the printed statements are run.
+  `MCP_REDACT_REQUIRE_REVOKE=1` together with `MCP_POSTURE_RECHECK_SECS=0` now refuses to start:
+  views and generated columns are found at start-up and on each re-check, so with the re-check off
+  one created later would be served until restart. With the re-check on, an object created between
+  two re-checks is served until the next one (60 s by default).
 
 ### Fixes
 

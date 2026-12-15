@@ -1464,6 +1464,21 @@ pub(crate) fn preflight_config() {
         );
     }
 
+    // Strict redaction is a promise about the role's privileges WHILE serving. Generated columns and
+    // views over a redacted column are discovered at start-up and on each posture re-check; with the
+    // re-check off, one created after start-up would be served until restart (0.1.15 review).
+    if validate::redaction_configured()
+        && std::env::var("MCP_REDACT_REQUIRE_REVOKE").is_ok_and(|v| v == "1" || v == "true")
+        && crate::posture::recheck_interval().is_none()
+    {
+        fatal.push(
+            "MCP_REDACT_REQUIRE_REVOKE=1 needs the posture re-check: with MCP_POSTURE_RECHECK_SECS=0 \
+             a view or generated column over a redacted column created after start-up would never \
+             be checked. Set MCP_POSTURE_RECHECK_SECS to a number of seconds (default 60), or drop \
+             MCP_REDACT_REQUIRE_REVOKE"
+                .into(),
+        );
+    }
     if !fatal.is_empty() {
         eprintln!("CONFIGURATION ERROR — the server will not start:");
         for f in &fatal {

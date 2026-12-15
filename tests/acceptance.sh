@@ -1793,6 +1793,10 @@ if ! kill -0 "$SRV" 2>/dev/null && grep -q 'REVOKE SELECT ON public.acc_v_ren FR
   ok "MCP_REDACT_REQUIRE_REVOKE refuses a role that can read a dependent view, with the REVOKE for each"
 else no "strict redaction served a role that can read a view over a redacted column" "$(tail -c 400 /tmp/acc_$PORT.log)"; fi
 stop
+# Discovery runs at start-up and on each posture re-check, so strict mode without the re-check
+# would miss a view created later: refused at start.
+out=$(env DATABASE_URL="$URL" MCP_REDACT_COLUMNS=ssn MCP_REDACT_REQUIRE_REVOKE=1 MCP_POSTURE_RECHECK_SECS=0 MCP_ADDR=127.0.0.1:$PORT timeout 10 "$BIN" 2>&1); rc=$?
+case "$rc:$out" in 2:*"needs the posture re-check"*) ok "strict redaction with the re-check off refuses to start";; *) no "strict redaction started with MCP_POSTURE_RECHECK_SECS=0" "rc=$rc $(printf '%s' "$out" | tail -c 200)";; esac
 start DATABASE_URL="postgres://acc_viewi:v@127.0.0.1:$PGPORT_ACC/postgres" MCP_REDACT_COLUMNS=ssn MCP_REDACT_REQUIRE_REVOKE=1 MCP_RATE_RPM=0
 r=$(tool query '{"sql":"SELECT id, name FROM acc_v_safe"}' | body)
 case "$r" in *'"name":"ada"'*) ok "a security_invoker view is not an exposure: the strict check passes and serves";; *) no "strict redaction refused a role whose only view over the column is security_invoker" "$r $(tail -c 200 /tmp/acc_$PORT.log)";; esac
