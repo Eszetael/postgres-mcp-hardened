@@ -251,6 +251,48 @@ pub(crate) const DERIVED_SQL: &str = "\
     JOIN pg_attribute a ON a.attrelid = t.rel AND a.attnum = t.col \
     ORDER BY 1, 2, 3";
 
+/// Views and materialized views whose definition reads a redacted (or derived) column, directly, as
+/// a whole row (`refobjsubid = 0`), or through another such view. The whole view counts: which output
+/// column carries the value is not recorded, and a view that only FILTERS on the column
+/// (`WHERE ssn LIKE '123%'`) answers questions about it. Through 0.1.14 `CREATE VIEW v AS SELECT ssn
+/// AS s FROM emp` returned every value as `s`, under `MCP_REDACT_REQUIRE_REVOKE=1` too, because a
+/// view runs with its owner's privileges and the check looked for a column named `ssn`.
+/// `invoker`: `security_invoker=true` (PostgreSQL 15+), where PostgreSQL checks the caller's own
+/// column privileges, so such a view is no exposure for the privilege check (the validator refuses it
+/// all the same). `readable`: the connected role can SELECT from it.
+pub(crate) const VIEWS_SQL: &str = "\
+    WITH RECURSIVE dv AS ( \
+        SELECT r.ev_class AS view, format('%I.%I.%I', sn.nspname, sc.relname, a.attname) AS source \
+        FROM pg_rewrite r \
+        JOIN pg_depend d ON d.classid = 'pg_rewrite'::regclass AND d.objid = r.oid \
+             AND d.refclassid = 'pg_class'::regclass AND d.refobjid <> r.ev_class \
+        JOIN pg_class sc ON sc.oid = d.refobjid \
+        JOIN pg_namespace sn ON sn.oid = sc.relnamespace \
+        JOIN pg_attribute a ON a.attrelid = d.refobjid AND a.attnum > 0 AND NOT a.attisdropped \
+             AND (a.attnum = d.refobjsubid OR d.refobjsubid = 0) \
+        WHERE lower(a.attname) = ANY($1) \
+        UNION \
+        SELECT r.ev_class, dv.source \
+        FROM dv \
+        JOIN pg_depend d ON d.classid = 'pg_rewrite'::regclass \
+             AND d.refclassid = 'pg_class'::regclass AND d.refobjid = dv.view \
+        JOIN pg_rewrite r ON r.oid = d.objid AND r.ev_class <> dv.view \
+    ) \
+    SELECT DISTINCT ON (c.oid) quote_ident(current_user) AS role, \
+           quote_ident(n.nspname) AS schema, quote_ident(c.relname) AS rel, \
+           n.nspname AS nspname, c.relname AS relname, \
+           CASE c.relkind WHEN 'm' THEN 'materialized view' ELSE 'view' END AS kind, \
+           EXISTS (SELECT 1 FROM unnest(c.reloptions) o WHERE lower(o) IN \
+                   ('security_invoker=true', 'security_invoker=on', 'security_invoker=1', \
+                    'security_invoker=yes')) AS invoker, \
+           dv.source AS source, \
+           (has_table_privilege(c.oid, 'SELECT') OR has_any_column_privilege(c.oid, 'SELECT')) \
+               AS readable \
+    FROM dv JOIN pg_class c ON c.oid = dv.view \
+    JOIN pg_namespace n ON n.oid = c.relnamespace \
+    WHERE c.relkind IN ('v', 'm') \
+    ORDER BY c.oid, dv.source";
+
 /// Asks every configured database for derived columns and adds them to the redacted set. Prints one
 /// note per column the first time it is seen. `Err` when any database could not be asked: then the
 /// set is not known to be complete.
@@ -294,6 +336,12 @@ pub(crate) fn resolve_derived_redaction() -> Result<(), String> {
     if !added.is_empty() && first_err.is_none() {
         return resolve_derived_redaction();
     }
+    // Then the views over any of them, now that the column set is complete.
+    if first_err.is_none() {
+        if let Err(e) = resolve_dependent_views() {
+            first_err = Some(e);
+        }
+    }
     match first_err {
         None => {
             DERIVED_READY.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -301,6 +349,80 @@ pub(crate) fn resolve_derived_redaction() -> Result<(), String> {
         }
         Some(e) => Err(e),
     }
+}
+
+/// One row of [`VIEWS_SQL`].
+struct DependentView {
+    role: String,
+    schema: String,
+    rel: String,
+    nspname: String,
+    relname: String,
+    kind: String,
+    invoker: bool,
+    source: String,
+    readable: bool,
+}
+
+fn dependent_views(db: &str) -> Result<Vec<DependentView>, String> {
+    let pats: Vec<String> = validate::redacted_column_list();
+    let v = query_catalog(VIEWS_SQL, &[&pats], Some(db))?;
+    let mut out = Vec::new();
+    for row in v
+        .get("rows")
+        .and_then(|r| r.as_array())
+        .into_iter()
+        .flatten()
+    {
+        let g = |k: &str| {
+            row.get(k)
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string()
+        };
+        let b = |k: &str| row.get(k).and_then(|x| x.as_bool()).unwrap_or(false);
+        out.push(DependentView {
+            role: g("role"),
+            schema: g("schema"),
+            rel: g("rel"),
+            nspname: g("nspname"),
+            relname: g("relname"),
+            kind: g("kind"),
+            invoker: b("invoker"),
+            source: g("source"),
+            // Unknown counts as readable: the privilege check fails closed.
+            readable: row
+                .get("readable")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(true),
+        });
+    }
+    Ok(out)
+}
+
+fn resolve_dependent_views() -> Result<(), String> {
+    let mut found = Vec::new();
+    for name in configured_databases() {
+        for v in dependent_views(&name)? {
+            found.push(validate::DerivedView {
+                relname: v.relname.to_lowercase(),
+                place: format!(
+                    "{} {}.{} in database {}",
+                    v.kind, v.nspname, v.relname, name
+                ),
+                source: v.source,
+            });
+        }
+    }
+    for v in validate::set_derived_views(found) {
+        eprintln!(
+            "MCP_REDACT_COLUMNS: {} reads the redacted column {}, so queries naming it are refused \
+             (by name, in every schema)",
+            setup_sql::comment_safe(&v.place),
+            setup_sql::comment_safe(&v.source)
+        );
+    }
+    Ok(())
 }
 
 static DERIVED_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -331,14 +453,15 @@ pub(crate) fn refresh_derived_redaction() {
     {
         return;
     }
-    let before = validate::derived_names().len();
-    if resolve_derived_redaction().is_err() || validate::derived_names().len() == before {
+    let count = || validate::derived_names().len() + validate::derived_views_count();
+    let before = count();
+    if resolve_derived_redaction().is_err() || count() == before {
         return;
     }
     let strict = std::env::var("MCP_REDACT_REQUIRE_REVOKE").is_ok_and(|v| v == "1" || v == "true");
     if let Verdict::Exposed(exposed) = verify_redaction_once() {
         eprintln!(
-            "WARNING: a generated column computed from a redacted column is readable by the role. Run:"
+            "WARNING: a generated column or view computed from a redacted column is readable by the role. Run:"
         );
         for line in &exposed {
             eprintln!("{}", line);
@@ -406,6 +529,32 @@ fn verify_redaction_once() -> Verdict {
             failed += 1;
             continue;
         };
+        // Views and materialized views over a redacted column run with their owner's privileges:
+        // the role reads the value through them whatever its own column grants say. Each one it can
+        // SELECT from is exposed as a whole, and re-granting some of its columns would not help, so
+        // the fix is a plain REVOKE. A `security_invoker` view is checked with the caller's own
+        // privileges by PostgreSQL and is not counted.
+        let Ok(views) = dependent_views(&name) else {
+            failed += 1;
+            continue;
+        };
+        let mut whole: Vec<(String, String)> = Vec::new();
+        for dv in views.iter().filter(|d| !d.invoker) {
+            whole.push((dv.schema.clone(), dv.rel.clone()));
+            if dv.readable {
+                exposed.push(format!(
+                    "  -- {} {}.{} in database {} reads {}\n  REVOKE SELECT ON {}.{} FROM {};",
+                    dv.kind,
+                    setup_sql::comment_safe(&dv.schema),
+                    setup_sql::comment_safe(&dv.rel),
+                    setup_sql::comment_safe(&name),
+                    setup_sql::comment_safe(&dv.source),
+                    dv.schema,
+                    dv.rel,
+                    dv.role
+                ));
+            }
+        }
         let empty = vec![];
         for row in v.get("rows").and_then(|r| r.as_array()).unwrap_or(&empty) {
             let get = |k: &str| {
@@ -415,6 +564,9 @@ fn verify_redaction_once() -> Verdict {
                     .to_string()
             };
             let (role, schema, rel) = (get("role"), get("schema"), get("rel"));
+            if whole.contains(&(schema.clone(), rel.clone())) {
+                continue; // reported above, as a whole
+            }
             let keep = get("keep");
             // Everything inside a `--` comment goes through `comment_safe`: a newline in a table name
             // would otherwise end the comment and start a statement of the attacker's choosing.

@@ -21,10 +21,50 @@
   is refreshed on the posture re-check schedule (`MCP_POSTURE_RECHECK_SECS`). Under
   `MCP_REDACT_REQUIRE_REVOKE=1` a role that can read a derived column is refused, with the `REVOKE`
   and `GRANT` that fix it. Being name-based, a column with the same name in another table is
-  redacted as well. A renamed view column (`CREATE VIEW v AS SELECT ssn AS s ...`) is still not
-  covered by name-based redaction; the column privilege remains the boundary.
+  redacted as well.
+- **Releases up to and including 0.1.14 return redacted values through views, including under
+  `MCP_REDACT_REQUIRE_REVOKE=1`.** A view runs with its owner's privileges, so after
+  `CREATE VIEW v AS SELECT id, ssn AS s FROM emp` and `GRANT SELECT ON v`, `SELECT s FROM v` returned
+  every value even to a role with no privilege on `emp.ssn`, and the start-up check, which looked
+  for columns named `ssn`, printed "verified". A view that only filters on the column
+  (`WHERE ssn LIKE '123%'`) answered questions about it; materialized views and views of such views
+  did the same. Affected: every release with `MCP_REDACT_COLUMNS` (0.1.0 to 0.1.14), any PostgreSQL
+  version, whenever the role can SELECT from a view or materialized view whose definition reads a
+  redacted column. Now each such view is found through `pg_depend` (directly, as a whole row, or
+  through other views, and over the generated columns above), named once in the start-up log,
+  marked in `list_tables` and `describe_table`, and every query that names it is refused, whatever
+  it selects. Under `MCP_REDACT_REQUIRE_REVOKE=1` a role that can SELECT from one is refused, with a
+  `REVOKE SELECT ON <view> FROM <role>` for each. A `security_invoker` view (PostgreSQL 15 and later)
+  is checked by PostgreSQL with the caller's own privileges, so it does not fail the start-up check;
+  queries naming it are still refused, which is the simpler rule. Discovery runs at start-up and on
+  the posture re-check schedule, and no data is served until it has run once.
+- **What to check now, on any version.** In psql, as a superuser, with your `MCP_REDACT_COLUMNS`
+  list and your server's role, this lists every view and materialized view that reads a redacted
+  column and whether the role can read it; revoke SELECT on each one marked `true`:
+
+  ```sql
+  WITH RECURSIVE dv AS (
+    SELECT r.ev_class AS view FROM pg_rewrite r
+    JOIN pg_depend d ON d.classid = 'pg_rewrite'::regclass AND d.objid = r.oid
+         AND d.refclassid = 'pg_class'::regclass AND d.refobjid <> r.ev_class
+    JOIN pg_attribute a ON a.attrelid = d.refobjid AND a.attnum > 0
+         AND (a.attnum = d.refobjsubid OR d.refobjsubid = 0)
+    WHERE lower(a.attname) = ANY (ARRAY['ssn'])          -- your MCP_REDACT_COLUMNS
+    UNION
+    SELECT r.ev_class FROM dv
+    JOIN pg_depend d ON d.classid = 'pg_rewrite'::regclass AND d.refobjid = dv.view
+    JOIN pg_rewrite r ON r.oid = d.objid AND r.ev_class <> dv.view)
+  SELECT DISTINCT dv.view::regclass AS view,
+         has_table_privilege('mcp_reader', dv.view, 'SELECT')        -- your server's role
+           OR has_any_column_privilege('mcp_reader', dv.view, 'SELECT') AS role_can_read
+  FROM dv JOIN pg_class c ON c.oid = dv.view WHERE c.relkind IN ('v', 'm');
+  ```
+
+  Generated columns computed from a redacted column show up with
+  `SELECT attrelid::regclass, attname FROM pg_attribute WHERE attgenerated <> ''` and a look at
+  their expressions.
 - **Upgrade note.** A deployment with `MCP_REDACT_REQUIRE_REVOKE=1` whose role can read such a
-  column will refuse to start after upgrading until the printed statements are run.
+  column or view will refuse to start after upgrading until the printed statements are run.
 
 ### Fixes
 

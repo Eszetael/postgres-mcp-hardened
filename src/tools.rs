@@ -136,7 +136,8 @@ pub(crate) fn handle_list_tables(args: &Value) -> Value {
             // partially visible, so listing it should show what is permitted rather than deny the
             // question — an agent that cannot discover what it MAY read ends up guessing, and the
             // operator switches the allowlist off.
-            let v = filter_visible_rows(v, schema, "table_name");
+            let mut v = filter_visible_rows(v, schema, "table_name");
+            mark_redacted_views(&mut v);
             audit("list_tables", "allowed", None);
             ok_content(&v)
         }
@@ -430,6 +431,29 @@ pub(crate) fn handle_resources_read(params: &Value) -> Value {
     }
 }
 
+fn redacted_view_note(dv: &crate::validate::DerivedView) -> String {
+    format!(
+        "reads the redacted column {}: queries naming this relation are refused",
+        dv.source
+    )
+}
+
+/// Flags, in a table list, the views a query may not name because they read a redacted column.
+fn mark_redacted_views(v: &mut Value) {
+    if let Some(rows) = v.get_mut("rows").and_then(|r| r.as_array_mut()) {
+        for row in rows.iter_mut() {
+            let dv = row
+                .get("table_name")
+                .and_then(|c| c.as_str())
+                .and_then(crate::validate::derived_view);
+            if let (Some(dv), Some(o)) = (dv, row.as_object_mut()) {
+                o.insert("redacted".into(), json!(true));
+                o.insert("redaction_note".into(), json!(redacted_view_note(&dv)));
+            }
+        }
+    }
+}
+
 /// Flags the columns this server will refuse to hand over, so the caller learns it while planning
 /// rather than when a finished query is rejected.
 fn mark_redacted_columns(v: &mut Value) {
@@ -548,6 +572,11 @@ pub(crate) fn handle_describe_table(args: &Value) -> Value {
             // Planning a query against a redacted column and finding out only when the finished
             // statement is refused costs a rewrite. The column list is where that belongs.
             mark_redacted_columns(&mut v);
+            if let Some(dv) = crate::validate::derived_view(table) {
+                if let Some(o) = v.as_object_mut() {
+                    o.insert("redactedView".into(), json!(redacted_view_note(&dv)));
+                }
+            }
             let v = v;
             // Pusty wynik = tabela nie istnieje albo rola jej nie widzi. Bez tego agent dostaje
             // `returnedRows: 0` and reads it as "a table with no columns" — a hallucination instead of an error.

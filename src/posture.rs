@@ -870,7 +870,7 @@ pub(crate) fn serving_blocked() -> Option<&'static str> {
     } else if crate::startup::redaction_unverified() {
         Some("MCP_REDACT_REQUIRE_REVOKE=1 and the database has not yet been checked for redacted columns the role can still read, so no queries are served until it has")
     } else if crate::startup::redaction_exposed() {
-        Some("MCP_REDACT_REQUIRE_REVOKE=1 and the role can read a generated column computed from a redacted column (see the server log for the REVOKE), so no queries are served")
+        Some("MCP_REDACT_REQUIRE_REVOKE=1 and the role can read a generated column or view computed from a redacted column (see the server log for the REVOKE), so no queries are served")
     } else {
         None
     }

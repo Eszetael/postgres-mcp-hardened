@@ -359,7 +359,7 @@ Beyond unit tests, the repository carries two harnesses that run in CI on every 
 - `--fuzz` — a deterministic fuzzer that mutates a corpus of known writes with transformations
   that do not change SQL meaning (comments, case, dollar-quoting, invisible Unicode, parentheses)
   and asserts that none of them ever becomes an allowed statement.
-- `tests/acceptance.sh` — an end-to-end suite that starts its own PostgreSQL and checks 481
+- `tests/acceptance.sh` — an end-to-end suite that starts its own PostgreSQL and checks 490
   behaviours: every write-bypass reported against the deprecated server (including the
   `COMMIT`/`END` injection), truthful results, schema introspection, protocol conformance,
   configuration mistakes failing loudly, audit tamper detection, fair use under load, and
@@ -817,7 +817,9 @@ defeated in review and are therefore described as depth rather than as boundarie
   PostgreSQL then refuses `SELECT *` on that table, so callers name columns instead; `describe_table`
   lists the columns the role can read and leaves the revoked one out. A generated column computed
   from a redacted column (`ssn_last4 AS (right(ssn, 4))`) is found through `pg_depend` and redacted
-  too, and the check above covers it.
+  too, and the check above covers it. So is a view or materialized view whose definition reads a
+  redacted column (it runs with its owner's privileges): queries naming it are refused, and the
+  check requires the role not to be able to SELECT from it, unless it is `security_invoker`.
 - **Prompt-injection aware:** row data is returned inside a `trusted="false"` provenance block with delimiters escaped, so a malicious cell can't hijack the agent.
 - **It generates the role you should be running as:** `--print-setup-sql` writes the DDL for a role
   that inherits nothing, bypasses nothing, creates nothing, reads only the relations you name, and —

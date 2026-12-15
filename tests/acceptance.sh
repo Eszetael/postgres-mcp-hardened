@@ -1756,6 +1756,38 @@ if ! kill -0 "$SRV" 2>/dev/null && grep -q 'exposes: ssn_last4' /tmp/acc_$PORT.l
   ok "MCP_REDACT_REQUIRE_REVOKE refuses a role that can read a derived column"
 else no "strict redaction served a role that can read a derived column" "$(tail -c 300 /tmp/acc_$PORT.log)"; fi
 stop
+# 0.1.15: a view runs with its owner's privileges, so through 0.1.14 `SELECT s FROM v` (s = ssn)
+# returned every value, under MCP_REDACT_REQUIRE_REVOKE=1 too.
+docker exec acc_pg psql -U postgres -qc "CREATE VIEW acc_v_ren AS SELECT id, ssn AS s FROM emp; CREATE VIEW acc_v_where AS SELECT id FROM emp WHERE ssn LIKE '123%'; CREATE VIEW acc_v_vv AS SELECT s FROM acc_v_ren; CREATE MATERIALIZED VIEW acc_m_ren AS SELECT id, ssn AS s FROM emp; CREATE VIEW acc_v_inv WITH (security_invoker = true) AS SELECT id, ssn AS s FROM emp; CREATE VIEW acc_v_safe AS SELECT id, name FROM emp; CREATE ROLE acc_viewr LOGIN PASSWORD 'v'; GRANT CONNECT ON DATABASE postgres TO acc_viewr; GRANT USAGE ON SCHEMA public TO acc_viewr; GRANT SELECT (id, name) ON emp TO acc_viewr; GRANT SELECT ON acc_v_ren, acc_v_where, acc_v_vv, acc_m_ren, acc_v_inv, acc_v_safe TO acc_viewr; CREATE ROLE acc_viewi LOGIN PASSWORD 'v'; GRANT CONNECT ON DATABASE postgres TO acc_viewi; GRANT USAGE ON SCHEMA public TO acc_viewi; GRANT SELECT (id, name) ON emp TO acc_viewi; GRANT SELECT ON acc_v_inv, acc_v_safe TO acc_viewi;" >/dev/null
+start DATABASE_URL="$URL" MCP_REDACT_COLUMNS=ssn MCP_RATE_RPM=0
+for sql in "SELECT s FROM acc_v_ren" "SELECT id FROM acc_v_where" "SELECT s FROM acc_v_vv" "SELECT s FROM acc_m_ren"; do
+  r=$(tool query "{\"sql\":\"$sql\"}" | body)
+  case "$r" in ERROR:*public.emp.ssn*) ok "a view over a redacted column is refused: $sql";; *) no "A VIEW OVER A REDACTED COLUMN WAS READ" "$sql -> $r";; esac
+done
+r=$(tool query '{"sql":"SELECT id, name FROM acc_v_safe"}' | body)
+case "$r" in *'"name":"ada"'*) ok "a view that does not read a redacted column still works";; *) no "a harmless view was refused" "$r";; esac
+r=$(tool list_tables '{"schema":"public"}' | body)
+echo "$r" | python3 -c '
+import json,sys
+rows={r["table_name"]:r for r in json.load(sys.stdin)["rows"]}
+sys.exit(0 if rows["acc_v_ren"].get("redacted") and rows["acc_m_ren"].get("redacted") and not rows["acc_v_safe"].get("redacted") else 1)' 2>/dev/null \
+  && ok "list_tables marks the views that read a redacted column" || no "list_tables does not mark dependent views" "$(printf '%s' "$r" | head -c 300)"
+r=$(tool describe_table '{"schema":"public","table":"acc_v_vv"}' | body)
+case "$r" in *'"redactedView"'*public.emp.ssn*) ok "describe_table says a view of such a view is refused";; *) no "describe_table does not mark a dependent view" "$r";; esac
+stop
+start DATABASE_URL="postgres://acc_viewr:v@127.0.0.1:$PGPORT_ACC/postgres" MCP_REDACT_COLUMNS=ssn MCP_REDACT_REQUIRE_REVOKE=1 MCP_RATE_RPM=0
+sleep 3
+if ! kill -0 "$SRV" 2>/dev/null && grep -q 'REVOKE SELECT ON public.acc_v_ren FROM acc_viewr' /tmp/acc_$PORT.log \
+   && grep -q 'REVOKE SELECT ON public.acc_m_ren FROM acc_viewr' /tmp/acc_$PORT.log \
+   && grep -q 'REVOKE SELECT ON public.acc_v_vv FROM acc_viewr' /tmp/acc_$PORT.log \
+   && ! grep -q 'acc_v_inv FROM' /tmp/acc_$PORT.log; then
+  ok "MCP_REDACT_REQUIRE_REVOKE refuses a role that can read a dependent view, with the REVOKE for each"
+else no "strict redaction served a role that can read a view over a redacted column" "$(tail -c 400 /tmp/acc_$PORT.log)"; fi
+stop
+start DATABASE_URL="postgres://acc_viewi:v@127.0.0.1:$PGPORT_ACC/postgres" MCP_REDACT_COLUMNS=ssn MCP_REDACT_REQUIRE_REVOKE=1 MCP_RATE_RPM=0
+r=$(tool query '{"sql":"SELECT id, name FROM acc_v_safe"}' | body)
+case "$r" in *'"name":"ada"'*) ok "a security_invoker view is not an exposure: the strict check passes and serves";; *) no "strict redaction refused a role whose only view over the column is security_invoker" "$r $(tail -c 200 /tmp/acc_$PORT.log)";; esac
+stop
 # G4: a connection that starts a request and never finishes it is closed
 start DATABASE_URL="$URL" MCP_CONN_TIMEOUT_SECS=3 MCP_STATEMENT_TIMEOUT=0
 python3 - "$PORT" <<'PY4' && ok "a stalled connection is closed after MCP_CONN_TIMEOUT_SECS" || no "a stalled connection was left open" ""
