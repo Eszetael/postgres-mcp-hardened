@@ -1758,14 +1758,19 @@ else no "strict redaction served a role that can read a derived column" "$(tail 
 stop
 # 0.1.15: a view runs with its owner's privileges, so through 0.1.14 `SELECT s FROM v` (s = ssn)
 # returned every value, under MCP_REDACT_REQUIRE_REVOKE=1 too.
-docker exec acc_pg psql -U postgres -qc "CREATE VIEW acc_v_ren AS SELECT id, ssn AS s FROM emp; CREATE VIEW acc_v_where AS SELECT id FROM emp WHERE ssn LIKE '123%'; CREATE VIEW acc_v_vv AS SELECT s FROM acc_v_ren; CREATE MATERIALIZED VIEW acc_m_ren AS SELECT id, ssn AS s FROM emp; CREATE VIEW acc_v_inv WITH (security_invoker = true) AS SELECT id, ssn AS s FROM emp; CREATE VIEW acc_v_safe AS SELECT id, name FROM emp; CREATE ROLE acc_viewr LOGIN PASSWORD 'v'; GRANT CONNECT ON DATABASE postgres TO acc_viewr; GRANT USAGE ON SCHEMA public TO acc_viewr; GRANT SELECT (id, name) ON emp TO acc_viewr; GRANT SELECT ON acc_v_ren, acc_v_where, acc_v_vv, acc_m_ren, acc_v_inv, acc_v_safe TO acc_viewr; CREATE ROLE acc_viewi LOGIN PASSWORD 'v'; GRANT CONNECT ON DATABASE postgres TO acc_viewi; GRANT USAGE ON SCHEMA public TO acc_viewi; GRANT SELECT (id, name) ON emp TO acc_viewi; GRANT SELECT ON acc_v_inv, acc_v_safe TO acc_viewi;" >/dev/null
+docker exec acc_pg psql -U postgres -qc "CREATE VIEW acc_v_ren AS SELECT id, ssn AS s FROM emp; CREATE VIEW acc_v_where AS SELECT id FROM emp WHERE ssn LIKE '123%'; CREATE VIEW acc_v_vv AS SELECT s FROM acc_v_ren; CREATE MATERIALIZED VIEW acc_m_ren AS SELECT id, ssn AS s FROM emp; CREATE VIEW acc_v_inv WITH (security_invoker = true) AS SELECT id, ssn AS s FROM emp; CREATE VIEW acc_v_safe AS SELECT id, name FROM emp; CREATE VIEW acc_v_wr1 AS SELECT e::text AS t FROM emp e WHERE id > 0; CREATE VIEW acc_v_wr2 AS SELECT id, (SELECT x::text FROM emp x WHERE x.id = c.id) AS t FROM customers c; CREATE VIEW acc_v_json AS SELECT e.id, to_jsonb(e) AS j FROM emp e; CREATE VIEW acc_v_count AS SELECT count(*) AS n FROM emp; CREATE ROLE acc_viewr LOGIN PASSWORD 'v'; GRANT CONNECT ON DATABASE postgres TO acc_viewr; GRANT USAGE ON SCHEMA public TO acc_viewr; GRANT SELECT (id, name) ON emp TO acc_viewr; GRANT SELECT ON acc_v_ren, acc_v_where, acc_v_vv, acc_m_ren, acc_v_inv, acc_v_safe, acc_v_wr1, acc_v_wr2, acc_v_json, acc_v_count TO acc_viewr; CREATE ROLE acc_viewi LOGIN PASSWORD 'v'; GRANT CONNECT ON DATABASE postgres TO acc_viewi; GRANT USAGE ON SCHEMA public TO acc_viewi; GRANT SELECT (id, name) ON emp TO acc_viewi; GRANT SELECT ON acc_v_inv, acc_v_safe TO acc_viewi;" >/dev/null
 start DATABASE_URL="$URL" MCP_REDACT_COLUMNS=ssn MCP_RATE_RPM=0
-for sql in "SELECT s FROM acc_v_ren" "SELECT id FROM acc_v_where" "SELECT s FROM acc_v_vv" "SELECT s FROM acc_m_ren"; do
+# Whole rows: once a view also names a column of the table, PostgreSQL records only that column, so
+# `e::text`, `to_jsonb(e)` and a whole-row subquery were missed (0.1.15 review).
+for sql in "SELECT s FROM acc_v_ren" "SELECT id FROM acc_v_where" "SELECT s FROM acc_v_vv" "SELECT s FROM acc_m_ren" \
+           "SELECT t FROM acc_v_wr1" "SELECT t FROM acc_v_wr2" "SELECT j FROM acc_v_json"; do
   r=$(tool query "{\"sql\":\"$sql\"}" | body)
   case "$r" in ERROR:*public.emp.ssn*) ok "a view over a redacted column is refused: $sql";; *) no "A VIEW OVER A REDACTED COLUMN WAS READ" "$sql -> $r";; esac
 done
 r=$(tool query '{"sql":"SELECT id, name FROM acc_v_safe"}' | body)
 case "$r" in *'"name":"ada"'*) ok "a view that does not read a redacted column still works";; *) no "a harmless view was refused" "$r";; esac
+r=$(tool query '{"sql":"SELECT n FROM acc_v_count"}' | body)
+case "$r" in *'"n":'*) ok "a view that names no column (count(*)) is not refused";; *) no "a count(*) view was refused" "$r";; esac
 r=$(tool list_tables '{"schema":"public"}' | body)
 echo "$r" | python3 -c '
 import json,sys
@@ -1780,6 +1785,9 @@ sleep 3
 if ! kill -0 "$SRV" 2>/dev/null && grep -q 'REVOKE SELECT ON public.acc_v_ren FROM acc_viewr' /tmp/acc_$PORT.log \
    && grep -q 'REVOKE SELECT ON public.acc_m_ren FROM acc_viewr' /tmp/acc_$PORT.log \
    && grep -q 'REVOKE SELECT ON public.acc_v_vv FROM acc_viewr' /tmp/acc_$PORT.log \
+   && grep -q 'REVOKE SELECT ON public.acc_v_wr1 FROM acc_viewr' /tmp/acc_$PORT.log \
+   && grep -q 'REVOKE SELECT ON public.acc_v_json FROM acc_viewr' /tmp/acc_$PORT.log \
+   && ! grep -q 'acc_v_count FROM' /tmp/acc_$PORT.log \
    && ! grep -q 'acc_v_inv FROM' /tmp/acc_$PORT.log; then
   ok "MCP_REDACT_REQUIRE_REVOKE refuses a role that can read a dependent view, with the REVOKE for each"
 else no "strict redaction served a role that can read a view over a redacted column" "$(tail -c 400 /tmp/acc_$PORT.log)"; fi

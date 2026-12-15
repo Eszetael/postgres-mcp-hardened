@@ -252,7 +252,7 @@ pub(crate) const DERIVED_SQL: &str = "\
     ORDER BY 1, 2, 3";
 
 /// Views and materialized views whose definition reads a redacted (or derived) column, directly, as
-/// a whole row (`refobjsubid = 0`), or through another such view. The whole view counts: which output
+/// a whole row, or through another such view. The whole view counts: which output
 /// column carries the value is not recorded, and a view that only FILTERS on the column
 /// (`WHERE ssn LIKE '123%'`) answers questions about it. Through 0.1.14 `CREATE VIEW v AS SELECT ssn
 /// AS s FROM emp` returned every value as `s`, under `MCP_REDACT_REQUIRE_REVOKE=1` too, because a
@@ -260,6 +260,15 @@ pub(crate) const DERIVED_SQL: &str = "\
 /// `invoker`: `security_invoker=true` (PostgreSQL 15+), where PostgreSQL checks the caller's own
 /// column privileges, so such a view is no exposure for the privilege check (the validator refuses it
 /// all the same). `readable`: the connected role can SELECT from it.
+///
+/// Whole rows: `e::text`, `to_jsonb(e)` or `(SELECT x FROM emp x ...)` carry every column, but
+/// PostgreSQL records them as a column dependency only when the view names no column of the table
+/// (`refobjsubid = 0`); once it also names `id`, only `id` is recorded (0.1.15 review, PostgreSQL 13
+/// and 17). So a view counts when it depends on a relation holding a redacted column AND its rule
+/// contains a whole-row Var (`:varattno 0`) anywhere, without mapping the Var to the relation: a
+/// whole-row reference to another table in the same view makes it count too. That over-refusal is
+/// accepted. A bare `refobjsubid = 0` is NOT enough on its own: `SELECT count(*) FROM emp` records it
+/// and reads no column.
 pub(crate) const VIEWS_SQL: &str = "\
     WITH RECURSIVE dv AS ( \
         SELECT r.ev_class AS view, format('%I.%I.%I', sn.nspname, sc.relname, a.attname) AS source \
@@ -269,7 +278,8 @@ pub(crate) const VIEWS_SQL: &str = "\
         JOIN pg_class sc ON sc.oid = d.refobjid \
         JOIN pg_namespace sn ON sn.oid = sc.relnamespace \
         JOIN pg_attribute a ON a.attrelid = d.refobjid AND a.attnum > 0 AND NOT a.attisdropped \
-             AND (a.attnum = d.refobjsubid OR d.refobjsubid = 0) \
+             AND (a.attnum = d.refobjsubid \
+                  OR r.ev_action::text LIKE '%:varattno 0 %') \
         WHERE lower(a.attname) = ANY($1) \
         UNION \
         SELECT r.ev_class, dv.source \

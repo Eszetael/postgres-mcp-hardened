@@ -37,7 +37,12 @@
   `REVOKE SELECT ON <view> FROM <role>` for each. A `security_invoker` view (PostgreSQL 15 and later)
   is checked by PostgreSQL with the caller's own privileges, so it does not fail the start-up check;
   queries naming it are still refused, which is the simpler rule. Discovery runs at start-up and on
-  the posture re-check schedule, and no data is served until it has run once.
+  the posture re-check schedule, and no data is served until it has run once. A whole row
+  (`e::text`, `to_jsonb(e)`, `(SELECT x FROM emp x ...)`) is recorded by PostgreSQL as a column
+  dependency only when the view names no column of the table, so a view counts as soon as it reads
+  a table with a redacted column and contains any whole-row reference; a view with a whole-row
+  reference to some other table in the same definition is refused too. A view that names no
+  column at all (`SELECT count(*) FROM emp`) is not refused.
 - **What to check now, on any version.** In psql, as a superuser, with your `MCP_REDACT_COLUMNS`
   list and your server's role, this lists every view and materialized view that reads a redacted
   column and whether the role can read it; revoke SELECT on each one marked `true`:
@@ -48,7 +53,7 @@
     JOIN pg_depend d ON d.classid = 'pg_rewrite'::regclass AND d.objid = r.oid
          AND d.refclassid = 'pg_class'::regclass AND d.refobjid <> r.ev_class
     JOIN pg_attribute a ON a.attrelid = d.refobjid AND a.attnum > 0
-         AND (a.attnum = d.refobjsubid OR d.refobjsubid = 0)
+         AND (a.attnum = d.refobjsubid OR r.ev_action::text LIKE '%:varattno 0 %')
     WHERE lower(a.attname) = ANY (ARRAY['ssn'])          -- your MCP_REDACT_COLUMNS
     UNION
     SELECT r.ev_class FROM dv
