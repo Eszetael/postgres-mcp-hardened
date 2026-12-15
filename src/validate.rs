@@ -4656,9 +4656,46 @@ impl Visitor for RowRefCollector {
     }
 }
 
-/// The configured column names, for a check that asks the database rather than the parser.
+/// The configured column names plus the generated columns derived from them, for a check that asks
+/// the database rather than the parser.
 pub(crate) fn redacted_column_list() -> Vec<String> {
-    redacted_names().to_vec()
+    let mut v = redacted_names().to_vec();
+    for d in derived_names() {
+        if !v.contains(&d) {
+            v.push(d);
+        }
+    }
+    v
+}
+
+/// Generated columns computed from a redacted column (`ssn_last4 GENERATED ALWAYS AS
+/// (right(ssn, 4))`, `ssn_copy AS (ssn)`). Their values ARE the redacted values, or a part of them,
+/// under a name the operator never listed, so they are redacted too: by name, like everything else
+/// here, which means a column of the same name in another table is redacted as well. Filled from the
+/// database by `startup::resolve_derived_redaction`; data is not served until it has been filled
+/// once (`startup::ensure_derived_redaction`).
+static DERIVED: Lazy<std::sync::RwLock<Vec<String>>> =
+    Lazy::new(|| std::sync::RwLock::new(Vec::new()));
+
+pub(crate) fn derived_names() -> Vec<String> {
+    DERIVED.read().unwrap_or_else(|p| p.into_inner()).clone()
+}
+
+/// Replaces the derived set; returns the names that were not in it before.
+pub(crate) fn set_derived_names(names: Vec<String>) -> Vec<String> {
+    let mut names: Vec<String> = names.into_iter().map(|n| n.to_lowercase()).collect();
+    names.sort();
+    names.dedup();
+    let mut cur = DERIVED.write().unwrap_or_else(|p| p.into_inner());
+    let added = names.iter().filter(|n| !cur.contains(n)).cloned().collect();
+    // Never shrinks while running: a column dropped and re-created between two refreshes must not
+    // open a window, and an over-wide list only refuses more.
+    for n in names {
+        if !cur.contains(&n) {
+            cur.push(n);
+        }
+    }
+    added
 }
 
 pub(crate) fn redaction_configured() -> bool {
@@ -4773,15 +4810,17 @@ fn unescape_sql_literal(s: &str) -> String {
 
 /// A redacted column name appearing anywhere inside a string literal. Substring, not equality:
 /// `'{password}'` and `'$.password'` are how JSON path and array-path syntax name a key.
-fn redacted_name_inside(lit: &str) -> Option<&'static str> {
-    redacted_names()
-        .iter()
+fn redacted_name_inside(lit: &str) -> Option<String> {
+    if let Some(n) = redacted_names().iter().find(|n| lit.contains(n.as_str())) {
+        return Some(n.clone());
+    }
+    derived_names()
+        .into_iter()
         .find(|n| lit.contains(n.as_str()))
-        .map(|n| n.as_str())
 }
 
 fn is_redacted(name: &str) -> bool {
-    redacted_names().iter().any(|p| p == name)
+    redacted_names().iter().any(|p| p == name) || derived_names().iter().any(|p| p == name)
 }
 
 /// Operator escape hatch: `MCP_ALLOW_FUNCTIONS=name1,name2`. A deliberate human decision that a given
@@ -6199,6 +6238,47 @@ mod join_oracle_tests {
             .evasion
             .or(scanner.hit)
             .filter(|m| m.contains(redacted) || m.contains("NATURAL"))
+    }
+
+    /// 0.1.15: a generated column computed from a redacted one is refused like the redacted column
+    /// itself — in the projection, as a WHERE oracle, in a JOIN USING, and named in a literal. The
+    /// names are unique to this test, because the derived set is process-wide.
+    #[test]
+    fn a_column_derived_from_a_redacted_one_is_refused_everywhere_the_original_is() {
+        set_derived_names(vec!["zz_ssn_last4_ut".into(), "ZZ_SSN_COPY_UT".into()]);
+        assert!(
+            derived_names().contains(&"zz_ssn_copy_ut".to_string()),
+            "lower-cased"
+        );
+        let refused = |sql: &str| {
+            let ast = Parser::parse_sql(&PostgreSqlDialect {}, sql).expect("parses");
+            let mut scanner = SecurityScanner {
+                hit: None,
+                redacted: None,
+                redaction_on: true,
+                row_refs: std::collections::HashSet::new(),
+                evasion: None,
+                oversized: None,
+                folded: FoldedTotal::default(),
+                body_selects: Vec::new(),
+            };
+            let _ = ast[0].visit(&mut scanner);
+            scanner.redacted.or(scanner.evasion).or(scanner.hit)
+        };
+        for sql in [
+            "SELECT zz_ssn_last4_ut FROM emp",
+            "SELECT e.ZZ_SSN_COPY_UT FROM emp e",
+            "SELECT id FROM emp WHERE zz_ssn_last4_ut = '6789'",
+            "SELECT emp.id FROM emp JOIN badge USING (zz_ssn_last4_ut)",
+            "SELECT to_jsonb(e) -> 'zz_ssn_copy_ut' FROM emp e",
+        ] {
+            assert!(refused(sql).is_some(), "accepted: {sql}");
+        }
+        assert!(refused("SELECT id, name FROM emp").is_none());
+        // Never shrinks: a refresh that no longer sees a column keeps refusing it.
+        assert!(set_derived_names(vec![]).is_empty());
+        assert!(is_redacted("zz_ssn_last4_ut"));
+        assert!(redacted_column_list().contains(&"zz_ssn_last4_ut".to_string()));
     }
 
     /// Existence oracle through a cast: `'secret.salaries'::regclass` resolves a name in the

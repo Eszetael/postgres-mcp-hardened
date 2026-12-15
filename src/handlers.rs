@@ -70,6 +70,10 @@ pub(crate) fn handle_request(req: &Value) -> Value {
         if let Some(why) = posture::ensure_baseline() {
             return json!({ "error": { "code": -32000, "message": why } });
         }
+        // Under redaction, not before the generated columns derived from a redacted one are known.
+        if let Some(why) = startup::ensure_derived_redaction() {
+            return json!({ "error": { "code": -32000, "message": why } });
+        }
     }
 
     let resp = match method {

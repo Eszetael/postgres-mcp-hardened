@@ -445,11 +445,23 @@ fn mark_redacted_columns(v: &mut Value) {
                 .map(|c| pats.iter().any(|p| *p == c.to_lowercase()))
                 .unwrap_or(false);
             if hit {
+                let derived = row
+                    .get("column_name")
+                    .and_then(|c| c.as_str())
+                    .is_some_and(|c| {
+                        let c = c.to_lowercase();
+                        crate::validate::derived_names().contains(&c)
+                            && !crate::db::redact_patterns().contains(&c)
+                    });
                 if let Some(o) = row.as_object_mut() {
                     o.insert("redacted".into(), json!(true));
                     o.insert(
                         "redaction_note".into(),
-                        json!("configured in MCP_REDACT_COLUMNS: values are masked and the column cannot be referenced"),
+                        if derived {
+                            json!("generated from a column in MCP_REDACT_COLUMNS: values are masked and the column cannot be referenced")
+                        } else {
+                            json!("configured in MCP_REDACT_COLUMNS: values are masked and the column cannot be referenced")
+                        },
                     );
                 }
             }

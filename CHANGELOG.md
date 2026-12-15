@@ -2,6 +2,30 @@
 
 ## Unreleased
 
+### Security — read before upgrading
+
+- **Releases up to and including 0.1.14 return the values of generated columns computed from a
+  redacted column.** Redaction matches column names, and a generated column has its own name. With
+  `MCP_REDACT_COLUMNS=ssn` and a column `ssn_last4 GENERATED ALWAYS AS (right(ssn, 4))`,
+  `SELECT ssn_last4 FROM emp` returned the last four digits; `ssn_copy GENERATED ALWAYS AS (ssn)`
+  returned the whole value; `WHERE ssn_last4 = '6789'` and `JOIN ... USING (ssn_last4)` answered as
+  oracles. `MCP_REDACT_REQUIRE_REVOKE=1` did not help: a role that could read `ssn_last4` but
+  not `ssn` was reported as "verified" and served. Affected: every release with `MCP_REDACT_COLUMNS`
+  (0.1.0 to 0.1.14), on PostgreSQL 12 or later (generated columns), when a table has a generated
+  column whose expression reads a redacted column and the role can SELECT that column. Not affected:
+  deployments without such columns.
+  Now, at start-up, the server asks each database (`pg_depend`, same table, followed transitively)
+  which generated columns are computed from a redacted column and redacts them too, by name, like
+  the configured ones: the validator refuses them, results mask them, `describe_table` marks them,
+  and the start-up log names each one. Data is not served until this has been resolved once, and it
+  is refreshed on the posture re-check schedule (`MCP_POSTURE_RECHECK_SECS`). Under
+  `MCP_REDACT_REQUIRE_REVOKE=1` a role that can read a derived column is refused, with the `REVOKE`
+  and `GRANT` that fix it. Being name-based, a column with the same name in another table is
+  redacted as well. A renamed view column (`CREATE VIEW v AS SELECT ssn AS s ...`) is still not
+  covered by name-based redaction; the column privilege remains the boundary.
+- **Upgrade note.** A deployment with `MCP_REDACT_REQUIRE_REVOKE=1` whose role can read such a
+  column will refuse to start after upgrading until the printed statements are run.
+
 ### Fixes
 
 - **A connection's lifetime no longer cuts a request in progress.** A connection lives at most ten

@@ -1728,6 +1728,34 @@ for redact in "" "MCP_REDACT_COLUMNS=ssn"; do
   case "$r" in *'"column_default":"upper(name)"'*'"is_generated":true'*) ok "and show the expression when every column in it is readable (${redact:-no redaction})";; *) no "a readable generated expression was hidden (${redact:-no redaction})" "$r";; esac
   stop
 done
+# 0.1.15: a generated column computed from a redacted column carried its values under another name.
+# Through 0.1.14, with MCP_REDACT_COLUMNS=ssn, `ssn_last4` returned the last four digits, `ssn_copy`
+# the whole number, and MCP_REDACT_REQUIRE_REVOKE=1 called a role that could read them safe.
+docker exec acc_pg psql -U postgres -qc "ALTER TABLE emp ADD COLUMN ssn_copy text GENERATED ALWAYS AS (ssn) STORED; INSERT INTO emp(id, name, salary, ssn) VALUES (1, 'ada', 10, '123-45-6789'); CREATE TABLE badge(id int, ssn_last4 text); INSERT INTO badge VALUES (1, '6789'); CREATE TABLE badge_tail(ssn_last4 text, tail text GENERATED ALWAYS AS (right(ssn_last4, 2)) STORED);" >/dev/null
+start DATABASE_URL="$URL" MCP_REDACT_COLUMNS=ssn MCP_RATE_RPM=0
+for sql in "SELECT ssn_last4 FROM emp" "SELECT ssn_copy FROM emp" "SELECT id FROM emp WHERE ssn_last4 = '6789'" \
+           "SELECT emp.id FROM emp JOIN badge USING (ssn_last4)"; do
+  r=$(tool query "{\"sql\":\"$sql\"}" | body)
+  case "$r" in ERROR:*) ok "derived from a redacted column, refused: $sql";; *) no "A COLUMN DERIVED FROM A REDACTED ONE WAS READ" "$sql -> $r";; esac
+done
+r=$(tool describe_table '{"schema":"public","table":"emp"}' | body)
+echo "$r" | python3 -c '
+import json,sys
+rows={r["column_name"]:r for r in json.load(sys.stdin)["rows"]}
+sys.exit(0 if all(rows[c].get("redacted") for c in ("ssn","ssn_last4","ssn_copy")) and not rows["name_up"].get("redacted") else 1)' 2>/dev/null \
+  && ok "describe_table marks the derived columns redacted, and only those" || no "describe_table does not mark derived columns" "$r"
+grep -q 'public.emp.ssn_last4 in database .* computed from a redacted column' /tmp/acc_$PORT.log \
+  && ok "start-up names each derived column" || no "no start-up note for derived columns" "$(tail -c 300 /tmp/acc_$PORT.log)"
+r=$(tool query '{"sql":"SELECT tail FROM badge_tail"}' | body)
+case "$r" in ERROR:*) ok "derivation is followed transitively (a column computed from a derived one)";; *) no "a column computed from a derived column was readable" "$r";; esac
+stop
+# The privilege check covers them: acc_genc reads ssn_last4 but not ssn, which 0.1.14 reported as safe.
+start DATABASE_URL="postgres://acc_genc:g@127.0.0.1:$PGPORT_ACC/postgres" MCP_REDACT_COLUMNS=ssn MCP_REDACT_REQUIRE_REVOKE=1 MCP_RATE_RPM=0
+sleep 3
+if ! kill -0 "$SRV" 2>/dev/null && grep -q 'exposes: ssn_last4' /tmp/acc_$PORT.log; then
+  ok "MCP_REDACT_REQUIRE_REVOKE refuses a role that can read a derived column"
+else no "strict redaction served a role that can read a derived column" "$(tail -c 300 /tmp/acc_$PORT.log)"; fi
+stop
 # G4: a connection that starts a request and never finishes it is closed
 start DATABASE_URL="$URL" MCP_CONN_TIMEOUT_SECS=3 MCP_STATEMENT_TIMEOUT=0
 python3 - "$PORT" <<'PY4' && ok "a stalled connection is closed after MCP_CONN_TIMEOUT_SECS" || no "a stalled connection was left open" ""

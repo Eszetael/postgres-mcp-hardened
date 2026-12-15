@@ -150,6 +150,19 @@ pub(crate) fn spawn_redaction_verification() {
     std::thread::spawn(move || {
         let mut told = false;
         loop {
+            // Derived columns first: the privilege check below must cover them, or a role that
+            // can read `ssn_last4` but not `ssn` is reported as safe.
+            if let Err(e) = resolve_derived_redaction() {
+                if !told {
+                    told = true;
+                    eprintln!(
+                        "MCP_REDACT_COLUMNS: could NOT ask the database for generated columns computed \
+                         from a redacted column ({e}); no data is served until it can. Retrying."
+                    );
+                }
+                std::thread::sleep(std::time::Duration::from_secs(5));
+                continue;
+            }
             match verify_redaction_once() {
                 Verdict::Verified => {
                     eprintln!(
@@ -200,6 +213,150 @@ pub(crate) fn spawn_redaction_verification() {
             }
         }
     });
+}
+
+/// Generated columns whose expression depends on a redacted column, in every configured database.
+///
+/// Found in the 0.1.15 review: with `MCP_REDACT_COLUMNS=ssn`, a column `ssn_last4 GENERATED ALWAYS
+/// AS (right(ssn, 4))` returned the last four digits, `ssn_copy AS (ssn)` the whole value, and
+/// `WHERE ssn_last4 = '6789'` answered as an oracle — and `MCP_REDACT_REQUIRE_REVOKE=1` reported the
+/// role as safe, because it could not read a column named `ssn`. The dependency is PostgreSQL's own
+/// record (`pg_depend`, same table), followed transitively so a chain is covered on a version that
+/// allows one (PostgreSQL 17 refuses a generated column over another generated column).
+pub(crate) const DERIVED_SQL: &str = "\
+    WITH RECURSIVE dep AS ( \
+        SELECT ad.adrelid AS rel, ad.adnum AS col, d.refobjsubid AS src \
+        FROM pg_attrdef ad \
+        JOIN pg_attribute a ON a.attrelid = ad.adrelid AND a.attnum = ad.adnum AND a.attgenerated <> '' \
+        JOIN pg_depend d ON d.classid = 'pg_attrdef'::regclass AND d.objid = ad.oid \
+             AND d.refclassid = 'pg_class'::regclass AND d.refobjid = ad.adrelid \
+             AND d.refobjsubid > 0 AND d.refobjsubid <> ad.adnum \
+        UNION \
+        SELECT d.objid, d.objsubid::int2, d.refobjsubid \
+        FROM pg_depend d \
+        JOIN pg_attribute a ON a.attrelid = d.objid AND a.attnum = d.objsubid AND a.attgenerated <> '' \
+        WHERE d.classid = 'pg_class'::regclass AND d.refclassid = 'pg_class'::regclass \
+          AND d.refobjid = d.objid AND d.objsubid > 0 AND d.refobjsubid > 0 \
+          AND d.refobjsubid <> d.objsubid \
+    ), tainted AS ( \
+        SELECT dp.rel, dp.col FROM dep dp \
+        JOIN pg_attribute s ON s.attrelid = dp.rel AND s.attnum = dp.src \
+        WHERE lower(s.attname) = ANY($1) \
+        UNION \
+        SELECT dp.rel, dp.col FROM dep dp JOIN tainted t ON t.rel = dp.rel AND t.col = dp.src \
+    ) \
+    SELECT DISTINCT n.nspname AS schema, c.relname AS rel, a.attname AS col \
+    FROM tainted t JOIN pg_class c ON c.oid = t.rel \
+    JOIN pg_namespace n ON n.oid = c.relnamespace \
+    JOIN pg_attribute a ON a.attrelid = t.rel AND a.attnum = t.col \
+    ORDER BY 1, 2, 3";
+
+/// Asks every configured database for derived columns and adds them to the redacted set. Prints one
+/// note per column the first time it is seen. `Err` when any database could not be asked: then the
+/// set is not known to be complete.
+pub(crate) fn resolve_derived_redaction() -> Result<(), String> {
+    let pats: Vec<String> = validate::redacted_column_list();
+    let mut found: Vec<(String, String)> = Vec::new();
+    let mut first_err = None;
+    for name in configured_databases() {
+        match query_catalog(DERIVED_SQL, &[&pats], Some(&name)) {
+            Ok(v) => {
+                for row in v
+                    .get("rows")
+                    .and_then(|r| r.as_array())
+                    .into_iter()
+                    .flatten()
+                {
+                    let g = |k: &str| row.get(k).and_then(|x| x.as_str()).unwrap_or("");
+                    let col = g("col").to_string();
+                    found.push((
+                        col.clone(),
+                        format!("{}.{}.{} in database {}", g("schema"), g("rel"), col, name),
+                    ));
+                }
+            }
+            Err(e) => {
+                first_err.get_or_insert(e);
+            }
+        }
+    }
+    let added = validate::set_derived_names(found.iter().map(|(c, _)| c.clone()).collect());
+    for (col, place) in &found {
+        if added.contains(&col.to_lowercase()) {
+            eprintln!(
+                "MCP_REDACT_COLUMNS: {} is a generated column computed from a redacted column, so it \
+                 is redacted too (by name, in every table)",
+                setup_sql::comment_safe(place)
+            );
+        }
+    }
+    // A redacted name may itself make further generated columns derived; repeat until stable.
+    if !added.is_empty() && first_err.is_none() {
+        return resolve_derived_redaction();
+    }
+    match first_err {
+        None => {
+            DERIVED_READY.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+        Some(e) => Err(e),
+    }
+}
+
+static DERIVED_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// For a data request under redaction: not before the derived columns are known. Tries once inline
+/// (the start-up thread may simply not have got there yet); fail-closed if it cannot.
+pub(crate) fn ensure_derived_redaction() -> Option<String> {
+    if !validate::redaction_configured() || DERIVED_READY.load(std::sync::atomic::Ordering::SeqCst)
+    {
+        return None;
+    }
+    match resolve_derived_redaction() {
+        Ok(()) => None,
+        Err(e) => Some(format!(
+            "MCP_REDACT_COLUMNS: the database could not be asked which generated columns are \
+             computed from a redacted column, so no data is served until it can ({e})"
+        )),
+    }
+}
+
+/// The periodic part, run on the posture re-check's schedule: a generated column added after start
+/// is picked up within one interval. Under `MCP_REDACT_REQUIRE_REVOKE=1` a new one the role can read
+/// stops data from being served (the start-up check would have refused to start).
+pub(crate) fn refresh_derived_redaction() {
+    // Only after the start-up resolution (and its privilege check) has run: before that, the start-up
+    // path is the one that reports, and two threads reporting the same columns helps nobody.
+    if !validate::redaction_configured() || !DERIVED_READY.load(std::sync::atomic::Ordering::SeqCst)
+    {
+        return;
+    }
+    let before = validate::derived_names().len();
+    if resolve_derived_redaction().is_err() || validate::derived_names().len() == before {
+        return;
+    }
+    let strict = std::env::var("MCP_REDACT_REQUIRE_REVOKE").is_ok_and(|v| v == "1" || v == "true");
+    if let Verdict::Exposed(exposed) = verify_redaction_once() {
+        eprintln!(
+            "WARNING: a generated column computed from a redacted column is readable by the role. Run:"
+        );
+        for line in &exposed {
+            eprintln!("{}", line);
+        }
+        if strict {
+            eprintln!(
+                "MCP_REDACT_REQUIRE_REVOKE=1 — no data is served until restart after the fix."
+            );
+            REDACTION_EXPOSED.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+}
+
+/// Raised when a refresh found a newly derived column the role can read, under strict redaction.
+static REDACTION_EXPOSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn redaction_exposed() -> bool {
+    REDACTION_EXPOSED.load(std::sync::atomic::Ordering::SeqCst)
 }
 
 /// Raised while `MCP_REDACT_REQUIRE_REVOKE=1` is waiting for a database verdict.

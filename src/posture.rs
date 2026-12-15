@@ -636,6 +636,8 @@ pub(crate) fn spawn_recheck() {
         .name("posture-recheck".into())
         .spawn(move || loop {
             let ok = check_now().is_ok();
+            // The redaction catalogue's derived columns follow the same schedule.
+            crate::startup::refresh_derived_redaction();
             // After a failure, try again soon: three failures in a row is the refusal threshold,
             // and it should not take three whole intervals to reach it.
             std::thread::sleep(if ok {
@@ -867,6 +869,8 @@ pub(crate) fn serving_blocked() -> Option<&'static str> {
         Some("the server has not yet been able to check what the database role is allowed to do, and does not serve queries until it has")
     } else if crate::startup::redaction_unverified() {
         Some("MCP_REDACT_REQUIRE_REVOKE=1 and the database has not yet been checked for redacted columns the role can still read, so no queries are served until it has")
+    } else if crate::startup::redaction_exposed() {
+        Some("MCP_REDACT_REQUIRE_REVOKE=1 and the role can read a generated column computed from a redacted column (see the server log for the REVOKE), so no queries are served")
     } else {
         None
     }
