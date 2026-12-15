@@ -40,6 +40,8 @@ jobs:
           echo "identifiers agree"
       - name: Fail when a NEWER revision is cut than the one we answer by default
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           # Rewritten 2026-08-07. The previous version of this step fired when `2026-07-28` appeared
@@ -52,8 +54,13 @@ jobs:
           # What matters from here on is the NEXT promotion: a directory newer than our default.
           ours=$(sed -n 's/.*Rev::V20260728 => "\([0-9-]*\)".*/\1/p' src/protocol.rs | head -1)
           [ -n "$ours" ] || { echo "could not find our own identifier in src/protocol.rs"; exit 1; }
-          dirs=$(curl -sSf --retry 3 \
-                 https://api.github.com/repos/modelcontextprotocol/modelcontextprotocol/contents/schema \
+          # Authenticated: an anonymous call from a shared runner IP got 403 (rate limit) on
+          # 2026-12-15 and read exactly like a detected drift. A failed fetch says so instead.
+          listing=$(curl -sSf --retry 3 \
+                 -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+                 https://api.github.com/repos/modelcontextprotocol/modelcontextprotocol/contents/schema) \
+            || { echo "::error title=Could not check upstream revisions::the GitHub API call failed; this is NOT a detected spec drift. Re-run the workflow."; exit 1; }
+          dirs=$(printf '%s' "$listing" \
                  | python3 -c 'import json,sys; print(" ".join(d["name"] for d in json.load(sys.stdin) if d["type"]=="dir"))')
           echo "schema directories upstream: $dirs"
           echo "our default revision:        $ours"
