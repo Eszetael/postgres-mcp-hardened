@@ -1712,6 +1712,10 @@ case "$r" in *'"column_name":"id"'*'"column_name":"name"'*) ok "describe_table w
 case "$r" in *email*) no "describe_table showed a column the role cannot read" "$r";; *) ok "and lists only the columns the role can read";; esac
 r=$(tool describe_table '{"schema":"public","table":"orders"}' | body)
 case "$r" in *"not found or not visible"*) ok "a table with no readable column is still not visible";; *) no "describe_table showed a table the role cannot read" "$r";; esac
+# Listing agrees with describing: a table granted column by column is listed, one with no grant is not.
+r=$(tool list_tables '{"schema":"public"}' | body)
+case "$r" in *'"customers"'*) case "$r" in *'"orders"'*) no "list_tables showed a table the role cannot read" "$r";; *) ok "list_tables lists a column-grant table and nothing the role cannot read";; esac;;
+             *) no "list_tables hid a column-grant table" "$r";; esac
 stop
 # A generated column's expression names the columns it is computed from. Under a column grant that
 # leaves them out, describe_table showed `(salary * (2)::numeric)` and `"right"(ssn, 4)`.

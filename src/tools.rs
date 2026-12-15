@@ -120,7 +120,9 @@ pub(crate) fn handle_list_tables(args: &Value) -> Value {
         "       obj_description(c.oid) AS description ",
         "FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace ",
         "WHERE n.nspname = $1 AND c.relkind IN ('r','p','v','m','f') ",
-        "  AND has_table_privilege(c.oid, 'SELECT') AND (NOT c.relispartition OR $2) ",
+        // Any readable column, as `describe_table` decides: a table granted column by column (the
+        // redaction setup) was describable but missing from this list until 0.1.15.
+        "  AND has_any_column_privilege(c.oid, 'SELECT') AND (NOT c.relispartition OR $2) ",
         "ORDER BY c.relname"
     );
     if let Some(e) = schema_missing(schema, db) {
@@ -250,7 +252,7 @@ pub(crate) fn resources_of(db: Option<&str>) -> Value {
         "FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace ",
         "WHERE n.nspname NOT IN ('pg_catalog', 'information_schema') ",
         "  AND n.nspname NOT LIKE 'pg_toast%' AND n.nspname NOT LIKE 'pg_temp%' ",
-        "  AND c.relkind IN ('r','p','v','m','f') AND has_table_privilege(c.oid, 'SELECT') ",
+        "  AND c.relkind IN ('r','p','v','m','f') AND has_any_column_privilege(c.oid, 'SELECT') ",
         // Partition CHILDREN are an implementation detail: a table split by month adds dozens of
         // near-identical entries and drowns the real schema. The parent is listed; set
         // MCP_SHOW_PARTITIONS=1 to see the children too.
