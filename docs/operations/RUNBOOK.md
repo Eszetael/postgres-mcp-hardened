@@ -59,7 +59,14 @@ binary or the digest of the image.
 ## 2. A2 - connect to a read-only replica when the customer has one
 
 Point `DATABASE_URL` at a hot standby, not the primary. A standby refuses writes at the engine
-level, which is a layer no bug of ours can remove.
+level, which is a layer no bug of ours can remove, for as long as the node stays a standby.
+The server does not notice when the standby it
+points at is promoted: `database_health` then shows `is_standby` false, but the posture and `/ready`
+do not change, and the engine-level layer is gone without a signal. The role, the validator and the
+read-only transaction still apply (a promotion was tested: writes were refused), so what is left is
+the layers of a primary. Alert on the promotion itself, or on `is_standby` turning false in
+`database_health` (`MONITORING.md`, section 5), and after any failover re-run the preflight
+(`scripts/preflight_role.sh`, step 10) against the new primary.
 
 ```sql
 -- run on the server DATABASE_URL points to; expect: t

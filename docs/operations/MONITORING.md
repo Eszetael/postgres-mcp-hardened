@@ -96,6 +96,17 @@ source.
 | `connections: ` ... `MCP_MAX_CONNECTIONS_PER_IP` | one address is at its cap | warn |
 | `HTTP server stopped:` or `Cannot listen on` | the listener is gone | page |
 
+Two behaviours that look worse than they are:
+
+- While the audit log cannot be written, every refused request prints its own `AUDIT WRITE FAILED (`
+  line on stderr (path, error, and the record that did not reach the log: `AUDIT WRITE FAILED ({path}): {error} — not in the log: {record}`).
+  Seven refused requests give seven lines. It is noisy and harmless: the record is kept on stderr, and
+  alarm on the first line, not on the count.
+- `/ready` answers `posture re-check refuses: the role gained privileges, or cannot be checked` also
+  when the cause is only connectivity (the database is down or unreachable and three re-checks failed).
+  The body does not tell the two apart; read the log for `POSTURE CHANGED` (a real privilege change)
+  or `POSTURE UNVERIFIED` and `Posture re-check failed (` (the check could not run).
+
 A restart of the process should itself alarm: the counters reset and a new `startup` audit record
 appears.
 
@@ -149,6 +160,7 @@ Run it on a copy if the log is large and the server is writing; the verifier rea
 | idle in transaction | `state = 'idle in transaction'` for the role | Warn above 10 s (the server sets `idle_in_transaction_session_timeout='10s'`) |
 | database memory | cgroup memory events for the database service (`memory.events`: `high`, `max`, `oom`, `oom_kill`) or container OOM events | Warn on `high`; page on `max`, `oom` or `oom_kill`. The memory limit is the control that bounds a runaway statement, so its first firing is a finding to explain |
 | database restarts | PostgreSQL log: `terminated by signal`, `all server processes terminated; reinitializing` | page |
+| promotion of the replica, when a replica is used | `database_health` tool (`is_standby`), or `SELECT pg_is_in_recovery();` on the node `DATABASE_URL` points to | Page when it turns false (`is_standby` false, `pg_is_in_recovery()` = `f`). The server does not notice a promotion: posture and `/ready` stay as they were, and the engine-level protection of a standby (`RUNBOOK.md` step 2) is gone. After a failover re-run `scripts/preflight_role.sh` against the new primary. |
 | replication lag, when a replica is used | `database_health` tool, or `pg_stat_replication` on the primary | Warn above `<seconds>`; the right number depends on what the customer accepts as stale |
 | role privileges, independent of the server | run the checks in `RUNBOOK.md` step 3, or `scripts/preflight_role.sh` (RUNBOOK step 10) | Weekly, and after any change on the database side. A non-empty result is an incident. This does not replace the server's own re-check, it checks the checker. |
 | TLS certificate expiry | database and proxy certificates | Warn at 30 days, page at 7 |
