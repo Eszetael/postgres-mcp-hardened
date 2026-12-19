@@ -82,10 +82,17 @@ docker image inspect --format '{{index .RepoDigests 0}}' ghcr.io/eszetael/postgr
 ```
 
 Run by digest (`ghcr.io/eszetael/postgres-mcp-hardened@sha256:<digest>`) so that the thing you tested
-is the thing that runs, whatever happens to the tag. Not verified in this branch: the README says the
-release signatures cover the container, but the release workflow's signing step signs the release
-files (`cosign sign-blob`), and no step that signs the image was found. Until that is confirmed, do not
-rely on `cosign verify <image>` succeeding, and treat the digest you pulled as a record, not a proof.
+is the thing that runs, whatever happens to the tag. Images from 0.1.16 on are signed by digest; verify before
+running one:
+
+```bash
+cosign verify ghcr.io/eszetael/postgres-mcp-hardened@sha256:<digest> \
+  --certificate-identity-regexp '^https://github.com/Eszetael/postgres-mcp-hardened/' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+```
+
+Images of 0.1.15 and older are not signed. Rolling back to one of those, the digest you pulled is a
+record, not a proof; prefer the signed release binary.
 The binary inside the image is built by the image's own `cargo build --locked --release`, so its hash
 does not equal the release archive's.
 
