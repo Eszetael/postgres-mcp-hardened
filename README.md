@@ -208,7 +208,8 @@ nothing to install alongside it.) Every release carries builds for Linux, macOS 
 on x86-64 and arm64, each with a checksum and a signature; verifying them is the next section.
 
 **As a container**, if that is how you run things. The image is distroless and runs as a non-root
-user, and the same signatures cover it as cover the binaries.
+user. From 0.1.16 the image is signed the same way, by digest; 0.1.15 and older images are not
+signed, so pin those by digest.
 
 ```bash
 docker run --rm -p 127.0.0.1:8080:8080 --memory=512m \
@@ -257,6 +258,14 @@ Pin the identity, not just the signature. Without `--certificate-identity-regexp
 A verified certificate names the workflow, the repository and the tag that built the file — you
 can read it with `base64 -d "$F.pem" | openssl x509 -noout -text` (cosign writes the certificate
 base64-encoded, which surprises people who try `openssl` on it directly).
+
+The container image (0.1.16 and later) is signed by digest with the same identity:
+
+```bash
+cosign verify ghcr.io/eszetael/postgres-mcp-hardened@sha256:<digest> \
+  --certificate-identity-regexp '^https://github.com/Eszetael/postgres-mcp-hardened/' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+```
 
 Older cosign builds predate `--bundle`; separate `.sig` and `.pem` files are published alongside
 for them, used as `--signature "$F.sig" --certificate "$F.pem"`. Current cosign marks those flags
@@ -717,6 +726,13 @@ What it cannot check: other databases in the cluster (it says which ones the rol
 run it there too), what a `SECURITY DEFINER` function or a foreign table actually returns, copies of
 the data under unrelated names, `pg_hba.conf`, and the host's memory limit. `tests/preflight_role.sh`
 runs it on a disposable PostgreSQL with one good role and one role per `FAIL` case.
+
+## Operating it
+
+For a deployment in front of a real database, the operations documents in [`docs/operations/`](docs/operations/):
+the [runbook](docs/operations/RUNBOOK.md) (stdio and HTTP, role, limits, audit log), [rollback and
+incident procedure](docs/operations/ROLLBACK_AND_INCIDENT.md), [monitoring](docs/operations/MONITORING.md)
+and a [deployment record template](docs/operations/DEPLOYMENT_RECORD_TEMPLATE.md).
 
 ## Limiting what the server can reach
 
