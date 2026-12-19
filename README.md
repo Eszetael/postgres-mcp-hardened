@@ -160,7 +160,8 @@ What it has not been through: nobody outside this project has run it against the
 **Wanted: deployments on real, read-only databases**, and reports of whatever looks wrong — a
 bypass through [`SECURITY.md`](SECURITY.md), anything else as an
 [issue](https://github.com/Eszetael/postgres-mcp-hardened/issues). Known limits are documented, not
-hidden, in [`THREAT_MODEL.md`](THREAT_MODEL.md).
+hidden, in [`THREAT_MODEL.md`](THREAT_MODEL.md), including the read-only SQL the parser refuses
+(`(expr).*`, `TABLE t`, `SEARCH` / `CYCLE`) and the rewrite for each.
 
 ## Latest release
 
@@ -1001,7 +1002,7 @@ Reproduce it with `tests/soak.sh` rather than believing the paragraph.
 | `MCP_DATABASE_URLS` | several databases from one server: `prod=postgres://…;dev=postgres://…` (tools then take a `database` argument) |
 | `MCP_SERVER_LABEL` | name shown in the client UI, e.g. `production` → `postgres-mcp-hardened (production)` |
 | `MCP_SHOW_PARTITIONS` | `1` to list partition children as well (hidden by default) |
-| `MCP_ALLOW_FUNCTIONS` | comma-separated functions to permit that we do not know to be read-only. Since 0.1.14 it has a second role: a user-defined or extension function called with only constant arguments is refused unless it is listed here (for example `MCP_ALLOW_FUNCTIONS=public.my_fn,mylib_fn`), because the validator has no size bound for it. Extension functions on the built-in size list (PostGIS, pgvector, pgcrypto, pg_trgm, unaccent, uuid-ossp...) are sized only when called unqualified; a schema-qualified name other than `pg_catalog` is not treated as the built-in |
+| `MCP_ALLOW_FUNCTIONS` | comma-separated functions to permit that we do not know to be read-only. Since 0.1.14 it has a second role: a function called with only constant arguments is refused unless it is listed here (for example `MCP_ALLOW_FUNCTIONS=public.my_fn,mylib_fn`), because the validator has no size bound for it. This is not limited to user-defined and extension functions: built-ins that are not on the size list are refused too (`txid_current_snapshot()`, `json_value('..')`, `array_sort(ARRAY[..])`), and `MCP_ALLOW_FUNCTIONS=txid_current_snapshot` lets that call through. Extension functions on the built-in size list (PostGIS, pgvector, pgcrypto, pg_trgm, unaccent, uuid-ossp...) are sized only when called unqualified; a schema-qualified name other than `pg_catalog` is not treated as the built-in |
 | `MCP_TRUSTED_EXTENSIONS` | comma-separated extensions whose functions count as built-in under a surface allowlist (default `pgcrypto,citext,hstore,pg_trgm,uuid-ossp,ltree,cube,earthdistance`; empty = none). With an allowlist active, start-up prints a warning naming every installed extension (PostGIS, pgvector, TimescaleDB, ...) that is not in this list, with the value to set. Extensions that reach outside the database (`dblink`, `postgres_fdw`, `file_fdw`, `adminpack`, `lo`, untrusted languages such as `plpython3u`) are named separately as ones not to trust and are never in that value |
 | `MCP_SSLROOTCERT` | path to a PEM CA bundle for TLS to PostgreSQL (e.g. the AWS RDS bundle); system and Mozilla roots are trusted by default |
 | `MCP_MAX_INFLIGHT_PER_CLIENT` | max concurrent requests from one client (default 4; `0` disables) |

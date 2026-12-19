@@ -252,6 +252,26 @@ server checks each one rather than assuming it.
   everything the role can see, including `pg_catalog`.
 - **Expensive but legitimate queries.** The cost guard uses estimates; a bad estimate is exactly
   when it fails, and bad estimates are common on databases nobody has analysed.
+- **Valid read-only SQL that the parser does not accept is refused.** Found by the 0.1.16 compatibility
+  run; none of these is a security gap, and each has a rewrite the validator allows (checked with
+  `--validate`):
+  - `(expr).*`, the expansion of a composite value, for example `SELECT (each(attrs)).* FROM t`,
+    `SELECT (jsonb_each(meta)).* FROM customers`, `SELECT (ST_Dump(g)).* FROM t`. Write the set-returning
+    function in `FROM`: `SELECT e.key, e.value FROM t, LATERAL each(t.attrs) AS e`,
+    `SELECT k.key, k.value FROM customers c CROSS JOIN LATERAL jsonb_each(c.meta) AS k`,
+    `SELECT d.path, d.geom FROM t, LATERAL ST_Dump(t.g) AS d`. Naming the fields,
+    `SELECT (r).a, (r).b FROM ...`, is accepted.
+  - `TABLE t`. Write `SELECT * FROM t` (`TABLE t LIMIT 2` becomes `SELECT * FROM t LIMIT 2`).
+  - The `SEARCH` and `CYCLE` clauses of a recursive CTE (PostgreSQL 14 and later). Carry the depth or
+    the path in a column of the CTE and order by it:
+    `WITH RECURSIVE t(n, depth) AS (VALUES (1, 0) UNION ALL SELECT n+1, depth+1 FROM t WHERE n < 10) SELECT n FROM t ORDER BY depth`,
+    or `path || (n+1)` with `NOT (n+1) = ANY(path)` in the recursive term in place of `CYCLE`.
+- **Functions called with only constant arguments are refused, built-ins included.** The rule is not
+  limited to user-defined and extension functions: a built-in that is not on the validator's size list
+  is refused the same way, for example `txid_current_snapshot()`, `json_value('..')` and
+  `array_sort(ARRAY[..])` (also `JSON_ARRAY(..)`, `show_chunks`, `approximate_row_count`,
+  `postgis_version()`, `hstore(..)`). The message names the function and says to apply it to a column
+  or to set `MCP_ALLOW_FUNCTIONS=<name>`; with the name listed the call is allowed.
 - **Functions are refused under an allowlist.** Not narrowed — refused, unless named in
   `MCP_ALLOW_FUNCTIONS`. A function body does not appear in a query plan, so there is nothing to
   check; a review used one to read a table the role had been explicitly denied. This is a real cost
