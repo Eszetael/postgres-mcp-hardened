@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- **The container image is now signed.** The README said the release signatures covered the image;
+  they covered only the release files. From the next release a `sign-image` job signs the image
+  index and each platform image by digest with the same keyless identity, and verifies the
+  signature before finishing. Images of 0.1.15 and older stay unsigned: pin them by digest, or use
+  the signed release binary.
+- Operations documents in `docs/operations/`: runbook, rollback and incident procedure, monitoring,
+  deployment record template.
+
 ## 0.1.15 — 2026-12-15 — redaction through views and generated columns, connection lifetime
 
 ### Security — read before upgrading

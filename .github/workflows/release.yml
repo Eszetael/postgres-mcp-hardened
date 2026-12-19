@@ -148,7 +148,8 @@ jobs:
   sign:
     # Keyless Sigstore: no key to store, no key to leak, and the identity in the certificate is this
     # workflow in this repository. `id-token: write` is requested HERE and nowhere else, because it
-    # is the permission that lets a job speak for the repository.
+    # is the permission that lets a job speak for the repository (and in `sign-image`, which signs
+    # the container the same way).
     needs: [checks, build]
     runs-on: ubuntu-latest
     permissions:
@@ -331,6 +332,8 @@ jobs:
   container:
     needs: [checks]
     runs-on: ubuntu-latest
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
     permissions:
       contents: read
       packages: write
@@ -356,6 +359,7 @@ jobs:
             type=raw,value=latest,enable=${{ !contains(github.ref, '-rc') }}
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        id: push
         with:
           context: .
           push: true
@@ -367,6 +371,37 @@ jobs:
           # that has to be re-run is exactly the moment nobody wants to wait an hour.
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+  # The README said the release signatures covered the image; until 0.1.16 nothing signed it.
+  # Signed by digest, never by tag: a tag can be moved after signing, a digest cannot. A separate
+  # job so the build job never holds `id-token: write`, and so a Sigstore outage fails this job
+  # alone (re-run it) instead of the image push.
+  sign-image:
+    needs: [container]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    steps:
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - name: Sign the image index by digest
+        env:
+          DIGEST: ${{ needs.container.outputs.digest }}
+        run: |
+          set -euo pipefail
+          [ -n "$DIGEST" ] || { echo "::error::the container job reported no digest"; exit 1; }
+          image="ghcr.io/${GITHUB_REPOSITORY,,}@${DIGEST}"
+          cosign sign --yes --recursive "$image"
+          cosign verify "$image" \
+            --certificate-identity-regexp "^https://github.com/${GITHUB_REPOSITORY}/\.github/workflows/release\.yml@refs/tags/v" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com >/dev/null
+          echo "signed and verified: $image"
 
   # Ostatni kanał: oficjalny rejestr MCP. Osobne zadanie, a nie krok w `npm`, bo publikacja do
   # rejestru ma się wydarzyć TYLKO wtedy, gdy pakiet naprawdę wszedł — wpis wskazujący wersję npm,
