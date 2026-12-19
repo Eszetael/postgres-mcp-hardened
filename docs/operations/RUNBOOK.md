@@ -1,7 +1,7 @@
 # Deployment runbook
 
 How to put `postgres-mcp-hardened` in front of a customer's PostgreSQL, over stdio or over HTTP.
-Written against release 0.1.15. Every setting, flag, endpoint and log line named here exists in
+Written against release 0.1.16. Every setting, flag, endpoint and log line named here exists in
 the source; where a step is advice about PostgreSQL or the host rather than about this server, it
 says so.
 
@@ -43,9 +43,9 @@ Pick one release and pin it. Never `latest`, never an unpinned `npx`.
 
 | Way in | Pinned form |
 |---|---|
-| npm (stdio clients) | `npx -y postgres-mcp-hardened@0.1.15 --stdio` |
-| Release binary | `postgres-mcp-hardened-<target>.tar.gz` (`.zip` on Windows) from the GitHub release `v0.1.15` |
-| Container | `ghcr.io/eszetael/postgres-mcp-hardened:0.1.15`, then record the image digest you pulled |
+| npm (stdio clients) | `npx -y postgres-mcp-hardened@0.1.16 --stdio` |
+| Release binary | `postgres-mcp-hardened-<target>.tar.gz` (`.zip` on Windows) from the GitHub release `v0.1.16` |
+| Container | `ghcr.io/eszetael/postgres-mcp-hardened:0.1.16`, then verify its signature by digest (README) and record the digest |
 
 Verification, with exact commands, is in `ROLLBACK_AND_INCIDENT.md`, section "Verifying what you
 install". Do it here too, not only on rollback: it is the same procedure. The npm launcher checks a
@@ -402,13 +402,20 @@ stdio: there is no probe. Start the client, call `security_posture`, and read th
 
 ## 10. A5 - preflight on the customer's database
 
-Run `scripts/preflight_role.sql` (being added in a separate branch; see A5) against the customer's
-database as the role the server will use, before the first start, and paste its output into the
-deployment record. A role that fails it does not go live. This runbook does not describe the script's
-options; read its header when it is available.
+Before the first start, run the pre-flight against the same host and database the server will use.
+Connect as a superuser or a `pg_monitor` member, not as the server's role, and name that role with
+`role`. Paste the whole output into the deployment record. Any `FAIL` means the role does not go live.
+Every `MANUAL` item (the replica reason, the cgroup memory limit) and the reason for every `WARN` are
+written into the record by hand.
 
-Until it is in your hands, the manual checks in step 3, the generator's own checks, and the start-up
-gate stand in, and the record must say that the script was not run.
+```bash
+export MCP_REDACT_COLUMNS=... MCP_ALLOW_TABLES=... MCP_ALLOW_SCHEMAS=...   # as the server will use them
+scripts/preflight_role.sh mcp_reader "postgres://admin@<replica-host>/<db>" | tee preflight.txt
+echo "exit $?"   # 0 no FAIL, 1 any FAIL, 2 usage, 3 the check did not complete
+```
+
+The README section "Checking the role before you start" lists every check and what it cannot see.
+Run it again in every other database the role can connect to (it lists them).
 
 ## 11. Pilot and the deployment record
 

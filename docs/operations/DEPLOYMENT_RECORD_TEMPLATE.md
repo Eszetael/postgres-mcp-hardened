@@ -86,7 +86,7 @@ Procedure: [`RUNBOOK.md`](RUNBOOK.md). Rollback and incidents:
 
 ## 6. A5: preflight output
 
-Run `scripts/preflight_role.sql` (see RUNBOOK step 10; the script is added in a separate branch).
+Run `scripts/preflight_role.sh` (RUNBOOK step 10).
 Paste its complete output here. If it was not run, say why and what stood in for it.
 
 ```
