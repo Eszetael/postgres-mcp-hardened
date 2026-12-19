@@ -164,10 +164,9 @@ hidden, in [`THREAT_MODEL.md`](THREAT_MODEL.md).
 
 ## Latest release
 
-Version 0.1.15 is a security release. Redaction (`MCP_REDACT_COLUMNS`) could be bypassed through views, materialized views and generated columns that read a redacted column, including under
-`MCP_REDACT_REQUIRE_REVOKE=1`: [GHSA-cc72-8pjp-7c27](https://github.com/Eszetael/postgres-mcp-hardened/security/advisories/GHSA-cc72-8pjp-7c27) (0.1.14 and older). Such objects are now found at start-up and refused.
-Behaviour change: strict mode now needs `MCP_POSTURE_RECHECK_SECS` > 0 and refuses to start while the role can read such an object. A connection's lifetime no longer cuts a request in progress.
-Details in [`CHANGELOG.md`](CHANGELOG.md#0115--2026-12-15--redaction-through-views-and-generated-columns-connection-lifetime); upgrade from 0.1.14 and older.
+Version 0.1.16 changes nothing in what the server allows or refuses. The container image is now signed (verify with cosign 3 or later), `scripts/preflight_role.sh` checks the database role before the first start, and [`docs/operations/`](docs/operations/) has the runbook, rollback, monitoring and deployment record.
+Details in [`CHANGELOG.md`](CHANGELOG.md#0116--2026-12-19--signed-container-image-role-pre-flight-operations-documents).
+Still on 0.1.14 or older? Upgrade: redaction could be bypassed through views and generated columns, [GHSA-cc72-8pjp-7c27](https://github.com/Eszetael/postgres-mcp-hardened/security/advisories/GHSA-cc72-8pjp-7c27), fixed in 0.1.15.
 
 ## `postgres-mcp-hardened` vs the archived original
 
@@ -259,7 +258,9 @@ A verified certificate names the workflow, the repository and the tag that built
 can read it with `base64 -d "$F.pem" | openssl x509 -noout -text` (cosign writes the certificate
 base64-encoded, which surprises people who try `openssl` on it directly).
 
-The container image (0.1.16 and later) is signed by digest with the same identity:
+The container image (0.1.16 and later) is signed by digest with the same identity. It needs cosign 3
+or later; cosign 2 answers "no signatures found", because cosign 3 stores the signature in a newer
+format:
 
 ```bash
 cosign verify ghcr.io/eszetael/postgres-mcp-hardened@sha256:<digest> \
