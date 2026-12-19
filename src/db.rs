@@ -148,8 +148,13 @@ pub(crate) fn normalize_sslmode(url: &str) -> String {
 /// (`disable` = no TLS, `prefer` = default, `require`/`verify-full` = mandatory).
 pub(crate) fn build_tls() -> Result<PgTls, String> {
     // rustls 0.23 requires an explicit crypto provider; ring is pure Rust, no OpenSSL — which the
-    // distroless image does not carry.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    // distroless image does not carry. rustls 0.23.48 deprecates ring for lacking post-quantum key
+    // exchange and points at aws-lc-rs, a second, native crypto stack (see Cargo.toml for why we
+    // carry one). We keep ring deliberately and name it explicitly below, so the choice is visible
+    // here rather than hidden in a process-wide default.
+    #[allow(deprecated)]
+    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+    let _ = (*provider).clone().install_default();
 
     let mut roots = rustls::RootCertStore::empty();
     // `MCP_SSLROOTCERT` REPLACES the trust anchors; it does not extend them.
@@ -212,7 +217,9 @@ pub(crate) fn build_tls() -> Result<PgTls, String> {
             }
         )
     });
-    let cfg = rustls::ClientConfig::builder()
+    let cfg = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("TLS configuration: {e}"))?
         .with_root_certificates(roots)
         .with_no_client_auth();
     Ok(tokio_postgres_rustls::MakeRustlsConnect::new(cfg))
