@@ -122,6 +122,21 @@ jobs:
       - run: cargo build --locked --release
       - run: ./tests/acceptance.sh
 
+  preflight-role:
+    # The role pre-flight operators run before the first start (scripts/preflight_role.sql). Plain
+    # SQL with version-dependent branches (MAINTAIN on 17, parameter privileges and
+    # security_invoker on 15), so it runs on the oldest and a recent version. Needs only docker.
+    strategy:
+      fail-fast: false
+      matrix:
+        pg: ["13", "17"]
+    runs-on: ${{ vars.RUNNER_LABEL || 'ubuntu-latest' }}
+    env:
+      PG_IMAGE: postgres:${{ matrix.pg }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: ./tests/preflight_role.sh
+
   adversarial:
     # The corpus is the public form of every claim this project makes about refusals. It runs here on
     # a throwaway schema, and anyone can run the same file against their own database — which is the

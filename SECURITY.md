@@ -76,6 +76,25 @@ Verify a log with `postgres-mcp-hardened --verify-audit <file>`. Be precise abou
   old keys go in `MCP_AUDIT_HMAC_KEYS_OLD`, so a rotated log still verifies end to end instead of
   looking like sabotage.
 
+## Check the role before the first start
+
+Run `scripts/preflight_role.sql` (or the `scripts/preflight_role.sh` wrapper) against the database
+before starting the server, as a superuser or a monitoring role, and keep its output with the
+deployment record. It is read-only (`BEGIN TRANSACTION READ ONLY` ... `ROLLBACK`) and checks, for
+the role and every role it may `SET ROLE` to: login, attributes, memberships, ownership, every write
+privilege (table, column, sequence, schema `CREATE`, database `CREATE`/`TEMPORARY`, parameter),
+`EXECUTE` on `SECURITY DEFINER` functions, the readable surface, whether it is connected to a
+replica, and the role's `statement_timeout`, `idle_in_transaction_session_timeout`, `work_mem`,
+`temp_file_limit` and `CONNECTION LIMIT`.
+
+Sensitive columns should be protected by the role, not by `MCP_REDACT_COLUMNS`. Given the same list
+(`-v redact=...`), the script fails if the role can read such a column directly, through a generated
+column, through a view or materialized view that is not `security_invoker`, through a foreign table
+mapped to it, or through a `SECURITY DEFINER` function it can execute, and warns about columns and
+tables with similar names. It cannot see the host's backend memory limit (cgroup), which
+`THREAT_MODEL.md` treats as mandatory, so it asks for it as a manual item. See the README section
+"Checking the role before you start" for usage and limits.
+
 ## The server checks its own role before exposing itself
 
 Pointing `DATABASE_URL` at a superuser and binding to `0.0.0.0` is the configuration that turns every
