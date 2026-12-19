@@ -1,7 +1,7 @@
 # Rollback and incident procedure
 
 Two things you hope not to need: going back to a previous version, and acting when something is
-wrong. Written against release 0.1.15. Fields in angle brackets (`<contact>`, `<hours>`) are for the
+wrong. Written against release 0.1.16. Fields in angle brackets (`<contact>`, `<hours>`) are for the
 owner of the deployment to fill in before go-live; the deployment record has a place for each.
 
 See also [`RUNBOOK.md`](RUNBOOK.md) (deploying), [`MONITORING.md`](MONITORING.md) (what raises an
@@ -291,8 +291,8 @@ said has to come from the client's side or the PostgreSQL log. `decision` values
 ### 2.6 Recover and close
 
 1. Remove the cause (revoke the grant the re-check found, fix the exposure, replace the credential).
-2. Re-run the checks in `RUNBOOK.md`: role checks, `scripts/preflight_role.sql` once available (see
-   A5 in the runbook), start-up lines, `/ready`, `security_posture`.
+2. Re-run the checks in `RUNBOOK.md`: role checks, `scripts/preflight_role.sh` (runbook
+   step 10), start-up lines, `/ready`, `security_posture`.
 3. Restore access in the reverse order of 2.3, narrowest first, and watch `MONITORING.md` closely
    for the next `<hours>`.
 4. Write the incident record: timeline from the audit log, what was exposed or not, what was

@@ -1,14 +1,29 @@
 # Changelog
 
-## Unreleased
+## 0.1.16 — 2026-12-19 — signed container image, role pre-flight, operations documents
+
+No security fix in the server; nothing changes in what it allows or refuses. Upgrade at your
+convenience.
 
 - **The container image is now signed.** The README said the release signatures covered the image;
-  they covered only the release files. From the next release a `sign-image` job signs the image
+  they covered only the release files. A `sign-image` job signs the image
   index and each platform image by digest with the same keyless identity, and verifies the
   signature before finishing. Images of 0.1.15 and older stay unsigned: pin them by digest, or use
   the signed release binary.
+- **Role pre-flight, `scripts/preflight_role.sql`** (and the wrapper `scripts/preflight_role.sh`).
+  Run it before the first start, as a superuser or `pg_monitor` member, against the client's
+  database. It checks the server's role and prints PASS/FAIL/WARN/MANUAL for the deployment record:
+  no write or CREATE/TEMP privilege, no SECURITY DEFINER EXECUTE, readable tables and schemas against
+  an allowlist, the role limits, the replica, and whether a redacted column can be read in any way
+  the server knows of (directly, generated columns, views by column or whole row, foreign tables,
+  SECURITY DEFINER functions). It is read-only and ends in ROLLBACK. CI runs it on PG 13 and 17.
 - Operations documents in `docs/operations/`: runbook, rollback and incident procedure, monitoring,
   deployment record template.
+- rustls 0.23.49, tokio 1.54.2, tokio-postgres 0.7.19. rustls deprecates its ring provider (no
+  post-quantum key exchange); we keep ring, now chosen explicitly when the TLS configuration is built.
+- Rust 1.100.1 for CI, the release binaries and the container alike. Since 0.1.13 the container
+  had been built with a newer compiler than the release binaries, because the base image was bumped
+  alone.
 
 ## 0.1.15 — 2026-12-15 — redaction through views and generated columns, connection lifetime
 

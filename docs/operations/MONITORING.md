@@ -1,7 +1,7 @@
 # Monitoring
 
 What to watch on a running deployment, where each signal comes from, and alarm thresholds to start
-from. Written against release 0.1.15.
+from. Written against release 0.1.16.
 
 **Every threshold below is a starting point.** None of them was derived from a customer's workload.
 Run the pilot (readiness D1) with them, look at what is normal for that customer, and change the
@@ -150,7 +150,7 @@ Run it on a copy if the log is large and the server is writing; the verifier rea
 | database memory | cgroup memory events for the database service (`memory.events`: `high`, `max`, `oom`, `oom_kill`) or container OOM events | Warn on `high`; page on `max`, `oom` or `oom_kill`. The memory limit is the control that bounds a runaway statement, so its first firing is a finding to explain |
 | database restarts | PostgreSQL log: `terminated by signal`, `all server processes terminated; reinitializing` | page |
 | replication lag, when a replica is used | `database_health` tool, or `pg_stat_replication` on the primary | Warn above `<seconds>`; the right number depends on what the customer accepts as stale |
-| role privileges, independent of the server | run the checks in `RUNBOOK.md` step 3, or `scripts/preflight_role.sql` once added (A5) | Weekly, and after any change on the database side. A non-empty result is an incident. This does not replace the server's own re-check, it checks the checker. |
+| role privileges, independent of the server | run the checks in `RUNBOOK.md` step 3, or `scripts/preflight_role.sh` (RUNBOOK step 10) | Weekly, and after any change on the database side. A non-empty result is an incident. This does not replace the server's own re-check, it checks the checker. |
 | TLS certificate expiry | database and proxy certificates | Warn at 30 days, page at 7 |
 
 ## 6. Quick triage
