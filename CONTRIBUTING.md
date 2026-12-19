@@ -23,6 +23,8 @@ same claim as "CI will be green".
 - `cargo test` and `cargo clippy --all-targets -- -D warnings` are clean.
 - `cargo fmt` has been run.
 - `./tests/acceptance.sh` passes (it starts its own PostgreSQL through Docker).
+- Changes to `scripts/preflight_role.sql` pass `./tests/preflight_role.sh` with
+  `PG_IMAGE=postgres:13` and `PG_IMAGE=postgres:17`.
 - Anything touching the validator also survives `./target/release/postgres-mcp-hardened --fuzz 300000`.
 
 ## Adding a rule to the validator

@@ -373,6 +373,8 @@ Beyond unit tests, the repository carries two harnesses that run in CI on every 
   `COMMIT`/`END` injection), truthful results, schema introspection, protocol conformance,
   configuration mistakes failing loudly, audit tamper detection, fair use under load, and
   multi-database deployments.
+- `tests/preflight_role.sh` — runs the role pre-flight (`scripts/preflight_role.sql`) on PostgreSQL
+  in Docker against a good role and one role per failure case, and checks that it changed nothing.
 
 ## Every reported problem, answered
 
@@ -682,6 +684,48 @@ to stay hidden gets handed back.
 
 The output ends with checks that return no rows when it worked, and a reminder that the server itself
 will tell you what the role can do the moment you point it at the database.
+
+### Checking the role before you start
+
+`scripts/preflight_role.sql` checks the role against the client's database before the server is
+started, and prints a protocol you can paste into the deployment record: one line per check, `PASS`,
+`FAIL`, `WARN`, `MANUAL` (something SQL cannot see, to be recorded by hand) or `SKIP` (could not be
+run, with the reason), and a summary. Run it as a superuser or as a monitoring role (`pg_monitor` is
+enough), against the same host and database the server will use:
+
+```bash
+psql -X -v role=mcp_reader -v redact=ssn,email -v 'tables=app.*' -v schemas=app \
+  -f scripts/preflight_role.sql "postgres://admin@db.internal/sales"
+# or, reading MCP_REDACT_COLUMNS / MCP_ALLOW_TABLES / MCP_ALLOW_SCHEMAS from the environment,
+# exit status 1 on any FAIL:
+scripts/preflight_role.sh mcp_reader "postgres://admin@db.internal/sales" | tee preflight.txt
+```
+
+It changes nothing: everything runs inside `BEGIN TRANSACTION READ ONLY` and ends in `ROLLBACK`.
+Each check is asked of the role and of every role it may `SET ROLE` to:
+
+- **Role:** `LOGIN`; no `SUPERUSER`, `BYPASSRLS`, `CREATEDB`, `CREATEROLE`, `REPLICATION`; no
+  membership of privileged or predefined roles; owns nothing; no `INSERT`, `UPDATE`, `DELETE`,
+  `TRUNCATE`, `REFERENCES`, `TRIGGER` (and `MAINTAIN` on 17+) at table or column level; no `UPDATE`
+  on sequences; no `CREATE` on any schema; no `CREATE` or `TEMPORARY` on the database; no parameter
+  privileges (15+); no `EXECUTE` on `SECURITY DEFINER` functions outside `pg_catalog`; no `USAGE`
+  on foreign-data wrappers. The readable relations and usable schemas are compared with `-v tables`
+  and `-v schemas`, or listed for you to confirm.
+- **Redacted columns** (`-v redact`, the server's `MCP_REDACT_COLUMNS`): `FAIL` if the role can read
+  one directly, through a generated column computed from it, through a view or materialized view
+  that reads it by column or whole row and is not `security_invoker`, through a foreign table mapped
+  to it, or through a `SECURITY DEFINER` function it can execute. The generated-column and view
+  queries are the server's own (`DERIVED_SQL` and `VIEWS_SQL` in `src/startup.rs`). Columns and
+  tables with similar names (`ssn_backup`, `staff_2025`) are a `WARN`: possible copies.
+- **Replica:** `PASS` on a hot standby (`pg_is_in_recovery()`), otherwise `MANUAL`: record why not.
+- **Limits:** `statement_timeout`, `idle_in_transaction_session_timeout`, `work_mem` and
+  `temp_file_limit` set on the role (not unlimited), and a `CONNECTION LIMIT`. The backend memory
+  limit on the database host (cgroup) cannot be seen from SQL and is always a `MANUAL` item.
+
+What it cannot check: other databases in the cluster (it says which ones the role can connect to;
+run it there too), what a `SECURITY DEFINER` function or a foreign table actually returns, copies of
+the data under unrelated names, `pg_hba.conf`, and the host's memory limit. `tests/preflight_role.sh`
+runs it on a disposable PostgreSQL with one good role and one role per `FAIL` case.
 
 ## Operating it
 
