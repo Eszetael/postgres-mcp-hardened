@@ -674,6 +674,13 @@ to stay hidden gets handed back.
 The output ends with checks that return no rows when it worked, and a reminder that the server itself
 will tell you what the role can do the moment you point it at the database.
 
+## Operating it
+
+For a deployment in front of a real database, the operations documents in [`docs/operations/`](docs/operations/):
+the [runbook](docs/operations/RUNBOOK.md) (stdio and HTTP, role, limits, audit log), [rollback and
+incident procedure](docs/operations/ROLLBACK_AND_INCIDENT.md), [monitoring](docs/operations/MONITORING.md)
+and a [deployment record template](docs/operations/DEPLOYMENT_RECORD_TEMPLATE.md).
+
 ## Limiting what the server can reach
 
 `MCP_ALLOW_SCHEMAS` and `MCP_ALLOW_TABLES` restrict which relations a query may touch. Either one
