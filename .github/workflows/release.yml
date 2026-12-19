@@ -123,7 +123,7 @@ jobs:
           done
 
       - name: Upload to release
-        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           # A `-rc` tag is a rehearsal of this workflow, not a release: it stays a draft so the
           # artefacts can be inspected before anything is visible to anyone.
@@ -197,7 +197,7 @@ jobs:
         if: ${{ github.event.repository.private }}
         run: |
           echo "::warning title=No provenance::This repository is private, so GitHub will not persist           a build attestation. The artefacts ARE signed (cosign keyless, see the .sig/.pem files);           only the SLSA provenance is missing, and it will be produced once the repository is public."
-      - uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+      - uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           draft: ${{ contains(github.ref, '-rc') }}
           prerelease: ${{ contains(github.ref, '-rc') }}
@@ -235,7 +235,7 @@ jobs:
           path: dist
           pattern: dist-*
           merge-multiple: true
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
           registry-url: 'https://registry.npmjs.org'
@@ -322,7 +322,7 @@ jobs:
       - run: cargo install cargo-cyclonedx --locked
       - run: cargo cyclonedx --format json --all
       - name: Attach the SBOM to the release
-        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           draft: ${{ contains(github.ref, '-rc') }}
           prerelease: ${{ contains(github.ref, '-rc') }}
