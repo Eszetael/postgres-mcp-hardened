@@ -26,7 +26,7 @@ sha2 = "0.11"
 # already carry rustls+ring for TLS and a second native crypto stack would be one too many, because
 # `rsa` and `sha2` are already in the tree so this adds little, and because pure Rust cross-compiles
 # to the five targets we release for without a C toolchain.
-jsonwebtoken = { version = "11", default-features = false, features = ["use_pem", "rust_crypto"] }
+jsonwebtoken = { version = "12", default-features = false, features = ["use_pem", "rust_crypto"] }
 # TLS to PostgreSQL via rustls (pure Rust) — the image is distroless and has no OpenSSL.
 # Without it the server cannot reach ANY hosted PostgreSQL (RDS/Supabase/Neon all require SSL).
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
